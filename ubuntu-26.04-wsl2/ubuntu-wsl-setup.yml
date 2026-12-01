@@ -1,0 +1,1334 @@
+---
+# Configuração DevOps/SRE para Ubuntu 26.04 no WSL2 (Docker Engine nativo).
+#
+# Pré-requisitos (uma vez; o pacote ansible já traz community.general e ansible.posix):
+#   sudo apt install -y python3-venv
+#   python3 -m venv ~/.venvs/ansible && ~/.venvs/ansible/bin/pip install ansible
+#   source ~/.venvs/ansible/bin/activate
+#
+# Uso (como seu usuário normal, sem sudo; o -K pede a senha do sudo):
+#   ansible-playbook ubuntu-wsl-setup.yml -K
+#   ansible-playbook ubuntu-wsl-setup.yml -K --tags tools
+#   ansible-playbook ubuntu-wsl-setup.yml -K --skip-tags upgrade
+#   ansible-playbook ubuntu-wsl-setup.yml -K --tags k3s -e k3s_lab=true   # k3s + Argo CD e add-ons
+#
+# Tags: base, upgrade, wsl, proxy, repos, vendor, docker, k3s, cloud, tools, claude-code, shell, git
+
+- name: Configuração DevOps/SRE Ubuntu 26.04 WSL2 com Docker Engine
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  # Repassado explicitamente porque o sudo descarta as variáveis de proxy
+  environment: "{{ proxy_env }}"
+
+  vars:
+    # --- Ajustáveis -----------------------------------------------------------
+    k8s_minor: v1.36                  # canal do kubectl em pkgs.k8s.io
+    mongodb_version: "8.0"
+    hashicorp_packages: [terraform]   # ex.: [terraform, packer, vault]
+    update_aws_cli: false             # true reinstala o AWS CLI na versão mais nova
+    # Com true, as ~30 pastas do PATH do Windows (lidas via 9p) deixam lento o
+    # autocompletar e o "command not found". Com false, só as pastas abaixo entram
+    # no PATH do zsh, o suficiente para code, explorer.exe, clip.exe e pwsh.exe.
+    wsl_append_windows_path: false
+    wsl_windows_path_dirs:
+      - /mnt/c/WINDOWS/system32
+      - /mnt/c/WINDOWS
+      - /mnt/c/WINDOWS/System32/WindowsPowerShell/v1.0
+      - /mnt/c/Program Files/PowerShell/7
+      - /mnt/c/Program Files/Microsoft VS Code/bin
+    # Serviços sem uso no WSL que atrasam o boot do systemd
+    wsl_disabled_services:
+      - snapd.service
+      - snapd.socket
+      - snapd.seeded.service
+      - wsl-pro.service
+      - lm-sensors.service
+      - landscape-client.service
+    # Docker inicia no primeiro uso (docker.socket) em vez de no boot (~1 s a menos)
+    docker_on_demand: true
+    # k3s fica instalado mas parado; suba com "sudo systemctl start k3s" (ou k3s-up).
+    # Com true, ele sobe no boot (consome ~500 MB de RAM e usa as portas 80/443/6443).
+    k3s_enable_on_boot: false
+    k3s_channel: stable
+    # Lab sobre o k3s: Argo CD, add-ons e ~/.kube/k3s.yaml. Desligado por padrão;
+    # ative com -e k3s_lab=true.
+    k3s_lab: false
+    argocd_install: true
+    argocd_manifest: https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+    # Add-ons do lab, instalados pelo próprio Argo CD como Applications de Helm
+    k3s_lab_addons:
+      sealed-secrets: true
+      argo-rollouts: true
+      kube-prometheus-stack: false    # Prometheus + Grafana; usa ~1 GB a mais de RAM
+    argocd_lab_apps:
+      - name: sealed-secrets
+        repo: https://bitnami.github.io/sealed-secrets
+        chart: sealed-secrets
+        namespace: kube-system
+        # "helm_values" e não "values": item.values no Jinja é o método values() do dicionário
+        helm_values:
+          # Nome que o kubeseal procura por padrão
+          fullnameOverride: sealed-secrets-controller
+      - name: argo-rollouts
+        repo: https://argoproj.github.io/argo-helm
+        chart: argo-rollouts
+        namespace: argo-rollouts
+        helm_values:
+          dashboard:
+            enabled: true
+      - name: kube-prometheus-stack
+        repo: https://prometheus-community.github.io/helm-charts
+        chart: kube-prometheus-stack
+        namespace: monitoring
+        helm_values:
+          grafana:
+            adminPassword: admin
+          # Componentes do control plane que o k3s não expõe separadamente
+          kubeEtcd: {enabled: false}
+          kubeControllerManager: {enabled: false}
+          kubeScheduler: {enabled: false}
+          kubeProxy: {enabled: false}
+    git_user_name: ""
+    git_user_email: ""
+    pipx_packages: [pre-commit, ansible-lint]
+
+    # Proxy corporativo: vale para as tarefas do playbook (inclusive com sudo), para o
+    # apt, o sudo, o Docker daemon e o shell (/etc/profile.d/proxy.sh). Vazio = sem
+    # proxy. Depois da primeira execução, o proxy já vem do ambiente. Ex.:
+    #   ansible-playbook ubuntu-wsl-setup.yml -K -e proxy_url=http://proxy.empresa:3128
+    proxy_url: "{{ lookup('ansible.builtin.env', 'https_proxy') or lookup('ansible.builtin.env', 'HTTPS_PROXY') }}"
+    no_proxy: >-
+      {{ lookup('ansible.builtin.env', 'no_proxy')
+         or 'localhost,127.0.0.1,::1,.local,.svc,.cluster.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16' }}
+    # CAs da inspeção TLS do proxy (arquivos PEM, ex.: exportados do Windows para
+    # /mnt/c/...). Entram no repositório de CAs do Ubuntu.
+    corporate_ca_files: []
+    # Serviços Git cujo SSH sai por túnel no proxy (a rede não libera a porta 22 nem
+    # resolve nomes públicos). Vale só quando o proxy responde, ou seja, na VPN.
+    ssh_proxy_hosts:
+      - github.com
+      - ssh.github.com
+      - gitlab.com
+      - altssh.gitlab.com
+      - ssh.dev.azure.com
+      - vs-ssh.visualstudio.com
+      - bitbucket.org
+      - altssh.bitbucket.org
+
+    # --- Derivados ------------------------------------------------------------
+    # Módulos como deb822_repository precisam do python do sistema (python3-debian),
+    # não do venv/pipx onde o Ansible está instalado.
+    ansible_python_interpreter: /usr/bin/python3
+
+    ubuntu_version: "{{ ansible_facts['distribution_version'] }}"
+    ubuntu_codename: "{{ ansible_facts['distribution_release'] }}"
+    deb_arch: "{{ {'x86_64': 'amd64', 'aarch64': 'arm64'}[ansible_facts['architecture']] }}"
+    arch_regex:
+      amd64: '(?:amd64|x86_64|64bit)'
+      arm64: '(?:arm64|aarch64)'
+
+    target_user: >-
+      {{ ansible_facts['env']['SUDO_USER'] | default(ansible_facts['user_id'], true) }}
+    target_home: "{{ ansible_facts['getent_passwd'][target_user][4] }}"
+    # Tarefas do usuário só usam sudo se o playbook foi iniciado como outro usuário
+    user_become: "{{ ansible_facts['user_id'] != target_user }}"
+
+    is_wsl: >-
+      {{ (ansible_facts['virtualization_type'] | default('') | lower == 'wsl')
+         or (ansible_facts['kernel'] | default('') | lower is search('microsoft')) }}
+
+    proxy_env: >-
+      {{ {'http_proxy': proxy_url, 'https_proxy': proxy_url, 'HTTP_PROXY': proxy_url,
+          'HTTPS_PROXY': proxy_url, 'no_proxy': no_proxy, 'NO_PROXY': no_proxy}
+         if proxy_url else {} }}
+
+    zsh_completion_dir: /usr/local/share/zsh/site-functions
+    devtools_state_dir: /usr/local/lib/devtools-versions
+    github_token: "{{ lookup('ansible.builtin.env', 'GITHUB_TOKEN') }}"
+    github_api_headers: >-
+      {{ {'Accept': 'application/vnd.github+json'}
+         | combine({'Authorization': 'Bearer ' ~ github_token} if github_token else {}) }}
+
+    # --- Pacotes do Ubuntu ----------------------------------------------------
+    base_packages:
+      - ca-certificates
+      - gpg
+      - build-essential
+      - python3-debian   # usado pelo módulo deb822_repository
+      - python3-venv     # venvs (com pip próprio) e pipx
+      - pipx
+      - zsh
+
+    common_util_packages:
+      # shell e produtividade
+      - bat
+      - command-not-found
+      - direnv
+      - entr
+      - eza
+      - fd-find
+      - fzf
+      - git
+      - git-delta
+      - jq
+      - plocate
+      - pv
+      - ripgrep
+      - tmux
+      - tree
+      - vim
+      - zoxide
+      # monitoramento e troubleshooting
+      - btop
+      - fastfetch
+      - iftop
+      - iotop
+      - lsof
+      - ncdu
+      - strace
+      - sysstat
+      # rede
+      - bind9-dnsutils
+      - curl
+      - ipcalc
+      - iputils-ping
+      - mtr
+      - netcat-openbsd
+      - nmap
+      - openssh-client
+      - rsync
+      - socat
+      - speedtest-cli
+      - tcpdump
+      - traceroute
+      - wget
+      - whois
+      # lint, segredos e kubernetes
+      - age
+      - kubectx
+      - shellcheck
+      - yamllint
+      # clientes de banco
+      - mysql-client
+      - postgresql-client
+      # arquivos
+      - unzip
+      - zip
+
+    # --- Repositórios de terceiros --------------------------------------------
+    # Com fallback_suite, o playbook testa se o fornecedor já publica a suite do
+    # 26.04 e, se ainda não publicar, usa a do 24.04 (noble).
+    apt_repos:
+      - name: docker
+        uris: https://download.docker.com/linux/ubuntu
+        suite: "{{ ubuntu_codename }}"
+        fallback_suite: noble
+        components: stable
+        key: https://download.docker.com/linux/ubuntu/gpg
+      - name: hashicorp
+        uris: https://apt.releases.hashicorp.com
+        suite: "{{ ubuntu_codename }}"
+        fallback_suite: noble
+        components: main
+        key: https://apt.releases.hashicorp.com/gpg
+      - name: azure-cli
+        uris: https://packages.microsoft.com/repos/azure-cli
+        suite: "{{ ubuntu_codename }}"
+        fallback_suite: noble
+        components: main
+        key: https://packages.microsoft.com/keys/microsoft.asc
+      - name: google-cloud-cli
+        uris: https://packages.cloud.google.com/apt
+        suite: cloud-sdk
+        components: main
+        key: https://packages.cloud.google.com/apt/doc/apt-key.gpg
+      - name: kubernetes
+        uris: "https://pkgs.k8s.io/core:/stable:/{{ k8s_minor }}/deb/"
+        suite: /
+        key: "https://pkgs.k8s.io/core:/stable:/{{ k8s_minor }}/deb/Release.key"
+      - name: helm
+        uris: https://packages.buildkite.com/helm-linux/helm-debian/any/
+        suite: any
+        components: main
+        key: https://packages.buildkite.com/helm-linux/helm-debian/gpgkey
+      - name: github-cli
+        uris: https://cli.github.com/packages
+        suite: stable
+        components: main
+        key: https://cli.github.com/packages/githubcli-archive-keyring.gpg
+      - name: "mongodb-org-{{ mongodb_version }}"
+        uris: https://repo.mongodb.org/apt/ubuntu
+        suite: "{{ ubuntu_codename }}/mongodb-org/{{ mongodb_version }}"
+        fallback_suite: "noble/mongodb-org/{{ mongodb_version }}"
+        components: multiverse
+        key: "https://pgp.mongodb.com/server-{{ mongodb_version }}.asc"
+
+    vendor_packages: "{{ vendor_base_packages + hashicorp_packages }}"
+    vendor_base_packages:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+      - kubectl
+      - helm
+      - gh
+      - azure-cli
+      - google-cloud-cli
+      - google-cloud-cli-gke-gcloud-auth-plugin
+      - mongodb-database-tools   # o mongosh vem do GitHub: a suite do 26.04 do repo não tem ele
+
+    # --- Ferramentas do GitHub Releases ---------------------------------------
+    # asset é uma regex do nome do arquivo; @ARCH@ vira o padrão da arquitetura.
+    # type: binary | deb | archive. Em archive, bin_path é o caminho do binário
+    # dentro do pacote (padrão: name). Fixe uma versão com `version: vX.Y.Z`;
+    # sem ela, usa a última release. A tag instalada fica em devtools_state_dir,
+    # então só baixa de novo quando sai uma versão nova.
+    github_tools:
+      - {name: yq, repo: mikefarah/yq, type: binary, asset: '^yq_linux_@ARCH@$', completion: 'shell-completion zsh'}
+      - {name: k9s, repo: derailed/k9s, type: deb, asset: '^k9s_linux_@ARCH@\.deb$', completion: 'completion zsh'}
+      - name: kubelogin
+        repo: Azure/kubelogin
+        type: archive
+        asset: '^kubelogin-linux-@ARCH@\.zip$'
+        bin_path: "bin/linux_{{ deb_arch }}/kubelogin"
+        completion: 'completion zsh'
+      - {name: argocd, repo: argoproj/argo-cd, type: binary, asset: '^argocd-linux-@ARCH@$', completion: 'completion zsh'}
+      - {name: stern, repo: stern/stern, type: archive, asset: '^stern_.*_linux_@ARCH@\.tar\.gz$', completion: '--completion zsh'}
+      - {name: helmfile, repo: helmfile/helmfile, type: archive, asset: '^helmfile_.*_linux_@ARCH@\.tar\.gz$', completion: 'completion zsh'}
+      - {name: sops, repo: getsops/sops, type: binary, asset: '^sops-v.*\.linux\.@ARCH@$'}
+      - {name: tflint, repo: terraform-linters/tflint, type: archive, asset: '^tflint_linux_@ARCH@\.zip$'}
+      - {name: trivy, repo: aquasecurity/trivy, type: deb, asset: '^trivy_.*_Linux-@ARCH@\.deb$', completion: 'completion zsh'}
+      - {name: hadolint, repo: hadolint/hadolint, type: binary, asset: '^hadolint-linux-@ARCH@$'}
+      - {name: dive, repo: wagoodman/dive, type: deb, asset: '^dive_.*_linux_@ARCH@\.deb$'}
+      - {name: mongosh, repo: mongodb-js/mongosh, type: deb, asset: '^mongodb-mongosh_.*_@ARCH@\.deb$'}
+      - {name: kubeseal, repo: bitnami-labs/sealed-secrets, type: archive, asset: '^kubeseal-.*-linux-@ARCH@\.tar\.gz$'}
+      - {name: kubectl-argo-rollouts, repo: argoproj/argo-rollouts, type: binary, asset: '^kubectl-argo-rollouts-linux-@ARCH@$'}
+
+    git_global_config:
+      init.defaultBranch: main
+      pull.rebase: "true"
+      push.autoSetupRemote: "true"
+      fetch.prune: "true"
+      rerere.enabled: "true"
+      merge.conflictStyle: zdiff3
+      core.autocrlf: input
+      core.pager: delta
+      interactive.diffFilter: delta --color-only
+      delta.navigate: "true"
+      delta.line-numbers: "true"
+
+  pre_tasks:
+    - name: Exibir detalhes da distribuição detectada
+      tags: [always]
+      ansible.builtin.debug:
+        msg:
+          - "Distribution: {{ ansible_facts['distribution'] | default('N/A') }}"
+          - "Version: {{ ubuntu_version }} ({{ ubuntu_codename }}) / {{ deb_arch }}"
+          - "Is WSL: {{ is_wsl }} / init: {{ ansible_facts['service_mgr'] }}"
+
+    - name: Validar Ubuntu 26.04 no WSL2
+      tags: [always]
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Ubuntu'
+          - ubuntu_version is match('^26\.04')
+          - is_wsl | bool
+        fail_msg: >-
+          Este playbook é apenas para Ubuntu 26.04 no WSL2. Detectado:
+          {{ ansible_facts['distribution'] | default('') }} {{ ubuntu_version | default('') }}
+
+    - name: Ler dados do usuário destino
+      tags: [always]
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ target_user }}"
+
+    # O 26.04 usa sudo-rs por padrão; o sudo clássico (sudo.ws) evita
+    # incompatibilidades com o prompt de senha do Ansible.
+    - name: Verificar se o sudo clássico está disponível
+      tags: [always]
+      ansible.builtin.stat:
+        path: /usr/bin/sudo.ws
+      register: classic_sudo
+
+    - name: Usar o sudo clássico no become
+      tags: [always]
+      ansible.builtin.set_fact:
+        ansible_become_exe: sudo.ws
+      when: classic_sudo.stat.exists
+
+    - name: Verificar integração do Docker Desktop
+      tags: [always]
+      ansible.builtin.stat:
+        path: /mnt/wsl/docker-desktop
+      register: docker_desktop
+
+    - name: Avisar sobre conflito com o Docker Desktop
+      tags: [always]
+      ansible.builtin.debug:
+        msg: >-
+          AVISO: a integração WSL do Docker Desktop está ativa. Desative-a para esta
+          distro (Settings > Resources > WSL integration) para não conflitar com o
+          Docker Engine instalado aqui.
+      when: docker_desktop.stat.exists
+
+  tasks:
+    - name: Proxy e CA corporativos
+      become: true
+      tags: [proxy]
+      block:
+        - name: Configurar o proxy do apt
+          ansible.builtin.copy:
+            dest: /etc/apt/apt.conf.d/95proxy
+            mode: "0644"
+            content: |
+              Acquire::http::Proxy "{{ proxy_url }}";
+              Acquire::https::Proxy "{{ proxy_url }}";
+          when: proxy_url | length > 0
+
+        - name: Exportar o proxy nos shells
+          ansible.builtin.copy:
+            dest: /etc/profile.d/proxy.sh
+            mode: "0644"
+            content: |
+              # Gerenciado pelo Ansible (ubuntu-wsl-setup.yml)
+              export http_proxy="{{ proxy_url }}" https_proxy="{{ proxy_url }}"
+              export HTTP_PROXY="{{ proxy_url }}" HTTPS_PROXY="{{ proxy_url }}"
+              export no_proxy="{{ no_proxy }}" NO_PROXY="{{ no_proxy }}"
+          when: proxy_url | length > 0
+
+        - name: Manter as variáveis de proxy no sudo
+          ansible.builtin.copy:
+            dest: /etc/sudoers.d/proxy
+            mode: "0440"
+            content: |
+              Defaults env_keep += "http_proxy https_proxy no_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY"
+            validate: visudo -cf %s
+          when: proxy_url | length > 0
+
+        # O túnel abaixo precisa do cliente SSH e do nc do OpenBSD (o único com -X connect).
+        # Imagens mínimas do Ubuntu (e algumas distros WSL importadas) vêm sem eles.
+        - name: Garantir cliente SSH e netcat-openbsd para o túnel
+          ansible.builtin.apt:
+            name: [openssh-client, netcat-openbsd]
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+          when: proxy_url | length > 0 and ssh_proxy_hosts | length > 0
+
+        # O proxy só carrega HTTP(S); o SSH do Git vai por túnel HTTP CONNECT (nc -X).
+        # O exec testa o proxy antes, então fora da VPN o SSH sai direto.
+        - name: Levar o SSH dos serviços Git pelo proxy
+          ansible.builtin.copy:
+            dest: /etc/ssh/ssh_config.d/50-corporate-proxy.conf
+            mode: "0644"
+            content: |
+              # Gerenciado pelo Ansible (ubuntu-wsl-setup.yml)
+              Match host {{ ssh_proxy_hosts | join(',') }} exec "nc -z -w 3 {{ ssh_proxy_host }} {{ ssh_proxy_port }} </dev/null >/dev/null 2>&1"
+                  ProxyCommand nc -X connect -x {{ ssh_proxy_host }}:{{ ssh_proxy_port }} %h %p
+          vars:
+            ssh_proxy_host: "{{ proxy_url | urlsplit('hostname') }}"
+            ssh_proxy_port: "{{ proxy_url | urlsplit('port') | default(3128, true) }}"
+          when: proxy_url | length > 0 and ssh_proxy_hosts | length > 0
+
+        - name: Instalar as CAs corporativas
+          ansible.builtin.copy:
+            src: "{{ item }}"
+            dest: "/usr/local/share/ca-certificates/{{ item | basename | splitext | first }}.crt"
+            mode: "0644"
+          loop: "{{ corporate_ca_files }}"
+          register: corporate_ca
+
+        # Não é handler de propósito: as próximas tarefas já baixam pacotes
+        # pelo proxy com inspeção TLS e precisam da CA instalada agora,
+        # e não no fim do play, quando os handlers rodam.
+        - name: Atualizar o repositório de CAs  # noqa: no-handler
+          ansible.builtin.command: update-ca-certificates
+          when: corporate_ca is changed
+          changed_when: true
+
+        # Python (requests, pip), Node, AWS e gcloud usam listas de CAs próprias
+        - name: Apontar as ferramentas para as CAs do sistema
+          ansible.builtin.copy:
+            dest: /etc/profile.d/corporate-ca.sh
+            mode: "0644"
+            content: |
+              # Gerenciado pelo Ansible (ubuntu-wsl-setup.yml)
+              b=/etc/ssl/certs/ca-certificates.crt
+              export REQUESTS_CA_BUNDLE=$b AWS_CA_BUNDLE=$b CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE=$b
+              export NODE_EXTRA_CA_CERTS=$b PIP_CERT=$b SSL_CERT_FILE=$b
+              unset b
+
+    - name: Sistema base
+      become: true
+      tags: [base]
+      block:
+        - name: Instalar pacotes base e utilitários
+          ansible.builtin.apt:
+            name: "{{ base_packages + common_util_packages }}"
+            state: present
+            update_cache: true
+            cache_valid_time: 3600
+
+        - name: Atualizar todos os pacotes do sistema
+          tags: [upgrade]
+          ansible.builtin.apt:
+            upgrade: dist
+            # Só atualiza a lista se a tarefa anterior não acabou de fazer isso (--tags upgrade)
+            update_cache: true
+            cache_valid_time: 3600
+
+        - name: Criar atalhos bat e fd (o Ubuntu instala como batcat e fdfind)
+          ansible.builtin.file:
+            src: "/usr/bin/{{ item.src }}"
+            dest: "/usr/local/bin/{{ item.dest }}"
+            state: link
+          loop:
+            - {src: batcat, dest: bat}
+            - {src: fdfind, dest: fd}
+
+        - name: Criar diretórios de completions e de controle de versões
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0755"
+          loop:
+            - "{{ zsh_completion_dir }}"
+            - "{{ devtools_state_dir }}"
+
+        - name: Aumentar limites de inotify (k3s, IDEs, file watchers)
+          ansible.posix.sysctl:
+            name: "{{ item.key }}"
+            value: "{{ item.value }}"
+            sysctl_file: /etc/sysctl.d/99-devops.conf
+          loop: "{{ {'fs.inotify.max_user_watches': 524288, 'fs.inotify.max_user_instances': 512} | dict2items }}"
+
+    - name: Configuração do WSL
+      become: true
+      tags: [wsl]
+      block:
+        - name: Habilitar systemd no /etc/wsl.conf
+          community.general.ini_file:
+            path: /etc/wsl.conf
+            section: boot
+            option: systemd
+            value: "true"
+            no_extra_spaces: true
+            mode: "0644"
+
+        - name: Definir se o PATH do Windows entra no WSL
+          community.general.ini_file:
+            path: /etc/wsl.conf
+            section: interop
+            option: appendWindowsPath
+            value: "{{ wsl_append_windows_path | string | lower }}"
+            no_extra_spaces: true
+            mode: "0644"
+
+        # service_facts só lista .service; aqui também entram sockets (snapd.socket)
+        - name: Verificar quais desses serviços estão instalados
+          ansible.builtin.command: systemctl list-unit-files --no-legend --plain {{ wsl_disabled_services | join(' ') }}
+          register: wsl_unit_files
+          changed_when: false
+          failed_when: false
+          when: ansible_facts['service_mgr'] == 'systemd'
+
+        - name: Desativar serviços sem uso no WSL
+          ansible.builtin.systemd_service:
+            name: "{{ item }}"
+            enabled: false
+            state: stopped
+          loop: "{{ wsl_disabled_services }}"
+          when:
+            - ansible_facts['service_mgr'] == 'systemd'
+            - item in (wsl_unit_files.stdout_lines | default([]) | map('split') | map('first') | list)
+
+    - name: Repositórios de terceiros
+      become: true
+      tags: [repos, vendor]
+      block:
+        - name: Verificar se os fornecedores já publicam pacotes para o 26.04
+          ansible.builtin.uri:
+            url: "{{ item.uris | regex_replace('/$', '') }}/dists/{{ item.suite }}/Release"
+            method: HEAD
+            status_code: [200, 403, 404]
+          check_mode: false   # só lê; roda também no --check
+          loop: "{{ apt_repos }}"
+          loop_control:
+            label: "{{ item.name }}"
+          when: item.fallback_suite is defined
+          register: repo_probes
+
+        - name: Configurar repositórios (deb822)
+          ansible.builtin.deb822_repository:
+            name: "{{ item.item.name }}"
+            types: deb
+            uris: "{{ item.item.uris }}"
+            suites: "{{ item.item.fallback_suite if (item.status | default(200)) != 200 else item.item.suite }}"
+            components: "{{ item.item.components | default(omit) }}"
+            architectures: "{{ deb_arch }}"
+            signed_by: "{{ item.item.key }}"
+            state: present
+          loop: "{{ repo_probes.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+          register: repo_config
+
+        - name: Avisar repositórios que ainda usam a suite do 24.04
+          ansible.builtin.debug:
+            msg: "{{ item.item.name }} ainda não publica '{{ item.item.suite }}'; usando '{{ item.item.fallback_suite }}'."
+          loop: "{{ repo_probes.results | selectattr('status', 'defined') | rejectattr('status', 'equalto', 200) }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+    - name: Instalar Docker, kubectl, Helm, Terraform, gh, clouds e MongoDB tools
+      become: true
+      tags: [vendor]
+      ansible.builtin.apt:
+        name: "{{ vendor_packages }}"
+        state: present
+        update_cache: true
+        # Lista nova obrigatória só quando um repositório mudou
+        cache_valid_time: "{{ 0 if (repo_config | default({})) is changed else 3600 }}"
+
+    - name: Docker Engine
+      become: true
+      tags: [docker]
+      block:
+        - name: Adicionar usuário destino ao grupo docker
+          ansible.builtin.user:
+            name: "{{ target_user }}"
+            groups: docker
+            append: true
+
+        - name: Configurar rotação de logs e BuildKit no Docker
+          ansible.builtin.copy:
+            dest: /etc/docker/daemon.json
+            mode: "0644"
+            content: |
+              {
+                "log-driver": "json-file",
+                "log-opts": { "max-size": "10m", "max-file": "3" },
+                "features": { "buildkit": true }
+              }
+          notify: Reiniciar Docker
+
+        - name: Criar diretório de override do serviço Docker
+          ansible.builtin.file:
+            path: /etc/systemd/system/docker.service.d
+            state: directory
+            mode: "0755"
+
+        - name: Configurar proxy do Docker daemon (docker pull)
+          ansible.builtin.copy:
+            dest: /etc/systemd/system/docker.service.d/http-proxy.conf
+            mode: "0644"
+            content: |
+              [Service]
+              Environment="HTTP_PROXY={{ proxy_url }}"
+              Environment="HTTPS_PROXY={{ proxy_url }}"
+              Environment="NO_PROXY={{ no_proxy }}"
+          when: proxy_url | length > 0
+          notify: Reiniciar Docker
+
+        - name: Habilitar o docker.socket (Docker sob demanda)
+          ansible.builtin.systemd_service:
+            name: docker.socket
+            enabled: true
+            state: started
+          when: ansible_facts['service_mgr'] == 'systemd'
+
+        # Com docker_on_demand, docker e containerd saem do boot; o socket inicia
+        # os dois no primeiro comando docker
+        - name: Definir se Docker e containerd sobem no boot
+          ansible.builtin.systemd_service:
+            name: "{{ item }}"
+            enabled: "{{ not docker_on_demand }}"
+          loop: [docker.service, containerd.service]
+          when: ansible_facts['service_mgr'] == 'systemd'
+
+    - name: Cluster Kubernetes local (k3s)
+      become: true
+      tags: [k3s]
+      when: ansible_facts['service_mgr'] == 'systemd'
+      block:
+        - name: Criar diretório de configuração do k3s
+          ansible.builtin.file:
+            path: /etc/rancher/k3s
+            state: directory
+            mode: "0755"
+
+        # O kubeconfig fica legível só pelo root e pelo grupo do usuário destino
+        - name: Configurar k3s
+          ansible.builtin.copy:
+            dest: /etc/rancher/k3s/config.yaml
+            mode: "0644"
+            content: |
+              write-kubeconfig-mode: "0640"
+              write-kubeconfig-group: "{{ target_user }}"
+
+        # Não sobrescreve o kubectl do apt; o proxy do ambiente vai para o k3s.service.env
+        - name: Instalar k3s
+          ansible.builtin.shell: curl -sfL https://get.k3s.io | sh -
+          args:
+            executable: /bin/bash
+            creates: /usr/local/bin/k3s
+          environment:
+            INSTALL_K3S_CHANNEL: "{{ k3s_channel }}"
+            INSTALL_K3S_SKIP_ENABLE: "true"
+            INSTALL_K3S_SKIP_START: "true"
+
+        - name: Gerar completion do zsh para o k3s
+          ansible.builtin.shell: k3s completion zsh > {{ zsh_completion_dir }}/_k3s
+          args:
+            creates: "{{ zsh_completion_dir }}/_k3s"
+
+        - name: Definir se o k3s sobe no boot
+          ansible.builtin.systemd_service:
+            name: k3s
+            enabled: "{{ k3s_enable_on_boot | bool }}"
+            state: "{{ 'started' if k3s_enable_on_boot | bool else omit }}"
+          # No --check o k3s não é instalado de fato, então o serviço ainda não existe
+          ignore_errors: "{{ ansible_check_mode }}"
+
+    - name: AWS CLI v2
+      tags: [cloud]
+      block:
+        - name: Verificar se o AWS CLI já está instalado
+          ansible.builtin.stat:
+            path: /usr/local/bin/aws
+          register: aws_bin
+
+        - name: Instalar ou atualizar o AWS CLI
+          when: not aws_bin.stat.exists or update_aws_cli | bool
+          become: true
+          block:
+            - name: Criar diretório temporário do AWS CLI
+              ansible.builtin.tempfile:
+                state: directory
+                suffix: -awscli
+              register: aws_tmp
+
+            - name: Baixar e extrair o AWS CLI
+              ansible.builtin.unarchive:
+                src: "https://awscli.amazonaws.com/awscli-exe-linux-{{ ansible_facts['architecture'] }}.zip"
+                dest: "{{ aws_tmp.path }}"
+                remote_src: true
+
+            - name: Executar o instalador do AWS CLI
+              ansible.builtin.command: "{{ aws_tmp.path }}/aws/install --update"
+              changed_when: true
+
+          always:
+            - name: Remover temporários do AWS CLI
+              ansible.builtin.file:
+                path: "{{ aws_tmp.path }}"
+                state: absent
+              when: aws_tmp.path is defined
+
+    - name: Ferramentas do GitHub Releases
+      become: true
+      tags: [tools]
+      block:
+        - name: Consultar releases no GitHub
+          ansible.builtin.uri:
+            url: "https://api.github.com/repos/{{ item.repo }}/releases/{{ ('tags/' ~ item.version) if item.version is defined else 'latest' }}"
+            headers: "{{ github_api_headers }}"
+          check_mode: false   # só lê; roda também no --check
+          loop: "{{ github_tools }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: gh_releases
+
+        - name: Escolher o arquivo de cada release e comparar com a versão instalada
+          ansible.builtin.set_fact:
+            gh_plan: >-
+              {{ gh_plan | default([]) + [item.item | combine({
+                   'tag': item.json.tag_name,
+                   'file': item.json.assets
+                           | selectattr('name', 'match', item.item.asset | replace('@ARCH@', arch_regex[deb_arch]), ignorecase=True)
+                           | first | default({}),
+                   'pending': (lookup('ansible.builtin.file', devtools_state_dir ~ '/' ~ item.item.name, errors='ignore') | trim)
+                              != item.json.tag_name
+                 })] }}
+          loop: "{{ gh_releases.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Validar que cada ferramenta tem arquivo para {{ deb_arch }}
+          ansible.builtin.assert:
+            that: item.file.name is defined
+            fail_msg: "Nenhum asset de {{ item.repo }} {{ item.tag }} casa com '{{ item.asset }}' para {{ deb_arch }}."
+            quiet: true
+          loop: "{{ gh_plan }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Separar ferramentas novas ou desatualizadas
+          ansible.builtin.set_fact:
+            gh_pending: "{{ gh_plan | selectattr('pending') | list }}"
+
+        - name: Ferramentas que seriam instaladas ou atualizadas (--check)
+          ansible.builtin.debug:
+            msg: "{{ gh_pending | map(attribute='name') | zip(gh_pending | map(attribute='tag')) | map('join', ' ') | list }}"
+          when: ansible_check_mode and gh_pending | length > 0
+
+        - name: Instalar ou atualizar ferramentas
+          when:
+            - gh_pending | length > 0
+            - not ansible_check_mode
+          block:
+            - name: Criar diretório temporário das ferramentas
+              ansible.builtin.tempfile:
+                state: directory
+                suffix: -devtools
+              register: gh_tmp
+
+            - name: Baixar arquivos das releases
+              ansible.builtin.get_url:
+                url: "{{ item.file.browser_download_url }}"
+                dest: "{{ gh_tmp.path }}/{{ item.file.name }}"
+                mode: "0644"
+              loop: "{{ gh_pending }}"
+              loop_control:
+                label: "{{ item.name }} {{ item.tag }}"
+
+            - name: Instalar binários
+              ansible.builtin.copy:
+                src: "{{ gh_tmp.path }}/{{ item.file.name }}"
+                dest: "/usr/local/bin/{{ item.name }}"
+                remote_src: true
+                mode: "0755"
+              loop: "{{ gh_pending | selectattr('type', 'equalto', 'binary') }}"
+              loop_control:
+                label: "{{ item.name }}"
+
+            - name: Instalar pacotes .deb
+              ansible.builtin.apt:
+                deb: "{{ gh_tmp.path }}/{{ item.file.name }}"
+              loop: "{{ gh_pending | selectattr('type', 'equalto', 'deb') }}"
+              loop_control:
+                label: "{{ item.name }}"
+
+            - name: Extrair binários dos pacotes compactados
+              ansible.builtin.unarchive:
+                src: "{{ gh_tmp.path }}/{{ item.file.name }}"
+                dest: "{{ gh_tmp.path }}"
+                include: ["{{ item.bin_path | default(item.name) }}"]
+                remote_src: true
+              loop: "{{ gh_pending | selectattr('type', 'equalto', 'archive') }}"
+              loop_control:
+                label: "{{ item.name }}"
+
+            - name: Instalar binários extraídos
+              ansible.builtin.copy:
+                src: "{{ gh_tmp.path }}/{{ item.bin_path | default(item.name) }}"
+                dest: "/usr/local/bin/{{ item.name }}"
+                remote_src: true
+                mode: "0755"
+              loop: "{{ gh_pending | selectattr('type', 'equalto', 'archive') }}"
+              loop_control:
+                label: "{{ item.name }}"
+
+            - name: Gerar completions do zsh
+              ansible.builtin.shell: "{{ item.name }} {{ item.completion }} > {{ zsh_completion_dir }}/_{{ item.name }}"
+              loop: "{{ gh_pending | selectattr('completion', 'defined') }}"
+              loop_control:
+                label: "{{ item.name }}"
+              changed_when: true
+
+            - name: Registrar versões instaladas
+              ansible.builtin.copy:
+                content: "{{ item.tag }}\n"
+                dest: "{{ devtools_state_dir }}/{{ item.name }}"
+                mode: "0644"
+              loop: "{{ gh_pending }}"
+              loop_control:
+                label: "{{ item.name }} {{ item.tag }}"
+
+          always:
+            - name: Remover temporários das ferramentas
+              ansible.builtin.file:
+                path: "{{ gh_tmp.path }}"
+                state: absent
+              when: gh_tmp.path is defined
+
+    # Camada sobre o k3s instalado no bloco "Cluster Kubernetes local (k3s)": liga o
+    # cluster (sem mudar o boot, que segue k3s_enable_on_boot), grava o kubeconfig e
+    # instala o Argo CD e os add-ons
+    - name: Lab local de Kubernetes (Argo CD e add-ons)
+      become: true
+      tags: [k3s]
+      when:
+        - k3s_lab | bool
+        - ansible_facts['service_mgr'] == 'systemd'
+      block:
+        - name: Ligar o k3s para instalar o lab
+          ansible.builtin.systemd_service:
+            name: k3s
+            state: started
+          ignore_errors: "{{ ansible_check_mode }}"
+
+        - name: Aguardar o kubeconfig do k3s
+          ansible.builtin.wait_for:
+            path: /etc/rancher/k3s/k3s.yaml
+            timeout: 120
+
+        - name: Ler o kubeconfig do k3s
+          ansible.builtin.slurp:
+            src: /etc/rancher/k3s/k3s.yaml
+          register: k3s_kubeconfig
+
+        - name: Criar a pasta ~/.kube
+          ansible.builtin.file:
+            path: "{{ target_home }}/.kube"
+            state: directory
+            owner: "{{ target_user }}"
+            mode: "0700"
+
+        # O k3s chama cluster, usuário e contexto de "default"; aqui viram "k3s"
+        - name: Gravar ~/.kube/k3s.yaml com o contexto k3s
+          ansible.builtin.copy:
+            dest: "{{ target_home }}/.kube/k3s.yaml"
+            content: "{{ k3s_kubeconfig.content | b64decode | regex_replace('(?m): default$', ': k3s') }}"
+            owner: "{{ target_user }}"
+            mode: "0600"
+
+        - name: Instalar o Argo CD
+          when: argocd_install | bool
+          block:
+            - name: Criar o namespace argocd
+              ansible.builtin.shell: k3s kubectl create namespace argocd --dry-run=client -o yaml | k3s kubectl apply -f -
+              register: argocd_namespace
+              changed_when: "'created' in argocd_namespace.stdout"
+
+            # Server-side apply: os CRDs do Argo CD passam do limite de anotação do apply comum
+            - name: Aplicar os manifestos do Argo CD
+              ansible.builtin.command: k3s kubectl apply -n argocd --server-side --force-conflicts -f {{ argocd_manifest }}
+              changed_when: false
+
+            - name: Aguardar o argocd-server ficar pronto
+              ansible.builtin.command: k3s kubectl -n argocd rollout status deployment/argocd-server --timeout=600s
+              changed_when: false
+
+            # O Argo CD instala e mantém cada add-on (sync automático); acompanhe pela interface
+            - name: Registrar os add-ons do lab no Argo CD
+              ansible.builtin.command: k3s kubectl apply -f -
+              args:
+                stdin: "{{ argocd_app | to_nice_yaml }}"
+              vars:
+                argocd_app:
+                  apiVersion: argoproj.io/v1alpha1
+                  kind: Application
+                  metadata:
+                    name: "{{ item.name }}"
+                    namespace: argocd
+                  spec:
+                    project: default
+                    source:
+                      repoURL: "{{ item.repo }}"
+                      chart: "{{ item.chart }}"
+                      targetRevision: "*"
+                      helm:
+                        releaseName: "{{ item.name }}"
+                        valuesObject: "{{ item.helm_values | default({}) }}"
+                    destination:
+                      server: https://kubernetes.default.svc
+                      namespace: "{{ item.namespace }}"
+                    syncPolicy:
+                      automated:
+                        prune: true
+                        selfHeal: true
+                      syncOptions:
+                        - CreateNamespace=true
+                        - ServerSideApply=true
+              loop: "{{ argocd_lab_apps }}"
+              loop_control:
+                label: "{{ item.name }}"
+              when: k3s_lab_addons[item.name] | default(false) | bool
+              register: argocd_app_apply
+              changed_when: argocd_app_apply.stdout is search('created|configured')
+
+    - name: Ambiente do usuário
+      become: "{{ user_become }}"
+      become_user: "{{ target_user }}"
+      block:
+        # Sem versão fixa de propósito (latest[git]): o Oh My Zsh e os plugins
+        # não publicam releases e se atualizam sozinhos (omz update). Com
+        # update: false o Ansible só clona na primeira vez e nunca mexe depois,
+        # então rodar o playbook de novo não muda nada.
+        - name: Instalar Oh My Zsh  # noqa: latest[git]
+          tags: [shell]
+          ansible.builtin.git:
+            repo: https://github.com/ohmyzsh/ohmyzsh.git
+            dest: "{{ target_home }}/.oh-my-zsh"
+            depth: 1
+            update: false
+
+        - name: Clonar tema Powerlevel10k e plugins do zsh  # noqa: latest[git]
+          tags: [shell]
+          ansible.builtin.git:
+            repo: "https://github.com/{{ item.repo }}.git"
+            dest: "{{ target_home }}/.oh-my-zsh/custom/{{ item.dest }}"
+            depth: 1
+            update: false
+          loop:
+            - {repo: romkatv/powerlevel10k, dest: themes/powerlevel10k}
+            - {repo: zsh-users/zsh-syntax-highlighting, dest: plugins/zsh-syntax-highlighting}
+            - {repo: zsh-users/zsh-autosuggestions, dest: plugins/zsh-autosuggestions}
+            - {repo: zsh-users/zsh-completions, dest: plugins/zsh-completions}
+
+        - name: Ler versão do gitstatusd exigida pelo Powerlevel10k
+          tags: [shell]
+          ansible.builtin.slurp:
+            src: "{{ target_home }}/.oh-my-zsh/custom/themes/powerlevel10k/gitstatus/install.info"
+          register: gitstatus_install_info
+
+        # Sem isso o p10k tenta baixar o gitstatusd ao abrir o shell, o que falha atrás de proxy
+        - name: Baixar gitstatusd para o cache do Powerlevel10k
+          tags: [shell]
+          vars:
+            gitstatus_arch: "{{ {'amd64': 'x86_64', 'arm64': 'aarch64'}[deb_arch] }}"
+            # [versão, sha256] da linha do install.info para esta arquitetura
+            gitstatus_info: >-
+              {{ gitstatus_install_info.content | b64decode
+                 | regex_findall('uname_s_glob="linux"; *uname_m_glob="' ~ gitstatus_arch
+                                 ~ '";.*?version="(v[0-9.]+)"; *sha256="([0-9a-f]+)"')
+                 | first }}
+            gitstatus_cache: "{{ target_home }}/.cache/gitstatus"
+          block:
+            - name: Criar diretório de cache do gitstatus
+              ansible.builtin.file:
+                path: "{{ gitstatus_cache }}"
+                state: directory
+                mode: "0755"
+
+            - name: Baixar gitstatusd {{ gitstatus_info[0] }}
+              ansible.builtin.get_url:
+                url: "https://github.com/romkatv/gitstatus/releases/download/{{ gitstatus_info[0] }}/gitstatusd-linux-{{ gitstatus_arch }}.tar.gz"
+                dest: "{{ gitstatus_cache }}/gitstatusd-{{ gitstatus_info[0] }}.tar.gz"
+                checksum: "sha256:{{ gitstatus_info[1] }}"
+                mode: "0644"
+              register: gitstatus_download
+
+            - name: Extrair gitstatusd
+              ansible.builtin.unarchive:
+                src: "{{ gitstatus_download.dest }}"
+                dest: "{{ gitstatus_cache }}"
+                remote_src: true
+              # Sem "when: ... is changed": o unarchive compara o conteúdo
+              # do .tar.gz com o que já está no disco e só extrai se mudou
+              # (versão nova do gitstatusd), então já é idempotente sozinho.
+
+        - name: Implantar .zshrc
+          tags: [shell]
+          ansible.builtin.copy:
+            dest: "{{ target_home }}/.zshrc"
+            mode: "0644"
+            backup: true
+            content: |
+              # Gerenciado pelo Ansible (ubuntu-wsl-setup.yml): alterações aqui são sobrescritas.
+              # Customizações pessoais: ~/.zshrc.local | Aliases DevOps: ~/.oh-my-zsh/custom/devops.zsh
+
+              # Instant prompt do Powerlevel10k: precisa ficar no topo.
+              if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+                source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+              fi
+
+              # Proxy e CA corporativos (tag proxy); o zsh não lê o /etc/profile.d sozinho
+              for f in /etc/profile.d/proxy.sh /etc/profile.d/corporate-ca.sh; do
+                [[ -r $f ]] && source $f
+              done
+              unset f
+
+              # Homebrew (Linuxbrew), se instalado: entra antes do oh-my-zsh para as
+              # completions do brew valerem
+              [[ -x /home/linuxbrew/.linuxbrew/bin/brew ]] && eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv zsh)"
+
+              export ZSH="$HOME/.oh-my-zsh"
+              ZSH_THEME="powerlevel10k/powerlevel10k"
+              # O oh-my-zsh foi clonado pelo Ansible: só avisa quando houver atualização
+              zstyle ':omz:update' mode reminder
+
+              # zsh-completions entra no fpath antes do compinit (feito pelo oh-my-zsh.sh)
+              fpath+=("$ZSH/custom/plugins/zsh-completions/src")
+
+              HISTSIZE=100000
+              SAVEHIST=100000
+              # Sem duplicados, comandos com espaço na frente ficam fora, histórico
+              # compartilhado entre terminais e !! / !$ mostram o comando antes de rodar
+              setopt HIST_IGNORE_ALL_DUPS HIST_IGNORE_SPACE HIST_REDUCE_BLANKS HIST_VERIFY SHARE_HISTORY
+
+              # Sugestões do zsh-autosuggestions: histórico primeiro, depois o completion
+              ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+
+              # zsh-syntax-highlighting precisa ser o último
+              plugins=(
+                git gh docker docker-compose kubectl helm terraform
+                aws azure gcloud fzf zoxide direnv sudo extract colored-man-pages
+                command-not-found zsh-autosuggestions zsh-syntax-highlighting
+              )
+
+              source "$ZSH/oh-my-zsh.sh"
+
+              export EDITOR=vim
+              export PATH="$HOME/.local/bin:$PATH"
+              # gh auth login, az login e afins abrem o navegador do Windows
+              export BROWSER=explorer.exe
+              {% if not wsl_append_windows_path %}
+
+              # Só as pastas úteis do Windows (appendWindowsPath=false no wsl.conf)
+              for dir in {{ wsl_windows_path_dirs | map('quote') | join(' ') }}; do
+                [[ -d $dir ]] && path+=("$dir")
+              done
+              unset dir
+              {% endif %}
+
+              # Lab k3s: o contexto "k3s" fica disponível junto com os outros clusters
+              [[ -f ~/.kube/k3s.yaml ]] && export KUBECONFIG="$HOME/.kube/config:$HOME/.kube/k3s.yaml"
+
+              [[ -f ~/.p10k.zsh ]] && source ~/.p10k.zsh
+              [[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
+
+        - name: Implantar aliases e funções DevOps
+          tags: [shell]
+          ansible.builtin.copy:
+            dest: "{{ target_home }}/.oh-my-zsh/custom/devops.zsh"
+            mode: "0644"
+            content: |
+              # Aliases e funções DevOps/SRE. Gerenciado pelo Ansible.
+              # O oh-my-zsh carrega este arquivo depois dos plugins, então ele tem precedência.
+              # Os aliases dos plugins não são repetidos aqui: git (g, gst, ga, gp, gl, gco,
+              # gb, gcb...), docker (dps, dpsa...) e kubectl (k, kgp, kgs, kaf, kdel, klf...).
+
+              # --- Navegação e sistema ----------------------------------------------------
+              alias ..='cd ..'
+              alias ...='cd ../..'
+              alias ls='ls -lh --color=auto'
+              alias la='ls -lah --color=auto'
+              alias l='eza --group-directories-first'
+              alias ll='eza -lh --git --group-directories-first'
+              alias lt='eza --tree --level=2 --group-directories-first'
+              alias c='clear'
+              alias cls='clear'
+              alias mkdir='mkdir -pv'
+              alias cp='cp -iv'
+              alias mv='mv -iv'
+              alias df='df -h'
+              alias dus='du -sh * | sort -h'
+              alias myip='curl -s ifconfig.me && echo'   # IP público (na VPN, o do proxy)
+              alias ports='ss -tulpen'
+              alias ping='ping -c 5'
+              alias h='history'
+              alias j='jobs -l'
+              alias here='explorer.exe .'   # abre a pasta atual no Explorer do Windows
+
+              # --- APT --------------------------------------------------------------------
+              alias apt-update='sudo apt update'
+              alias apt-upgrade='sudo apt update && sudo apt full-upgrade -y'
+              alias apt-remove='sudo apt autoremove -y'
+              alias apt-search='apt search'
+              alias apt-install='sudo apt install -y'
+
+              # --- Git --------------------------------------------------------------------
+              alias gc='git commit -m'   # substitui o gc do plugin (git commit -v)
+
+              # --- Docker -----------------------------------------------------------------
+              alias up='docker compose up -d'
+              alias down='docker compose down'
+              alias dpa='docker ps -a'
+              alias di='docker images'
+              alias drm='docker rm'
+              alias drmi='docker rmi'
+              alias dlogs='docker logs -f'
+              alias dexec='docker exec -it'
+              alias dbuild='docker build -t'
+              alias dstats='docker stats --no-stream'
+              alias dclean='docker system prune -f'
+
+              dbash() { docker exec -it "$1" /bin/bash; }
+              dsh()   { docker exec -it "$1" /bin/sh; }
+
+              # --- Kubernetes -------------------------------------------------------------
+              alias kga='kubectl get all'
+              alias kget='kubectl get'
+              # Contexto e namespace: kubectx e kubens direto, sem alias (TAB completa, sem
+              # argumento abre o fzf; "kubectx -c" mostra o atual, "kubectx -" volta ao anterior)
+
+              kexec() { kubectl exec -it "$@"; }
+              kdb()   { kubectl exec -it "$1" -- /bin/bash; }
+              ksh()   { kubectl exec -it "$1" -- /bin/sh; }
+
+              # Eventos do namespace, mais recentes por último
+              kev() { kubectl get events --sort-by=.lastTimestamp "$@"; }
+
+              # Pods que não estão Running nem Succeeded, em todos os namespaces
+              kbad() { kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded; }
+
+              # Decodifica todas as chaves de um Secret: ksecret <nome> [-n ns]
+              ksecret() { kubectl get secret "$1" "${@:2}" -o json | jq '.data | map_values(@base64d)'; }
+
+              # Pod efêmero com ferramentas de rede (dig, curl, tcpdump...) no namespace atual
+              knetshoot() { kubectl run "netshoot-$RANDOM" --rm -it --restart=Never --image=nicolaka/netshoot -- "${@:-zsh}"; }
+
+              # --- Lab k3s (Argo CD e add-ons com -e k3s_lab=true) ----------------------
+              # O k3s não sobe no boot: ligue quando for usar e desligue para liberar a RAM.
+              # O k3s-up também grava ~/.kube/k3s.yaml com o contexto "k3s" (o k3s chama
+              # cluster, usuário e contexto de "default").
+              k3s-up() {
+                sudo systemctl start k3s || return
+                local i
+                for i in {1..30}; do [[ -r /etc/rancher/k3s/k3s.yaml ]] && break; sleep 1; done
+                mkdir -p ~/.kube
+                sed 's/: default$/: k3s/' /etc/rancher/k3s/k3s.yaml > ~/.kube/k3s.yaml && chmod 600 ~/.kube/k3s.yaml
+                export KUBECONFIG="$HOME/.kube/config:$HOME/.kube/k3s.yaml"
+                kubectl config use-context k3s >/dev/null && kubectl get nodes
+              }
+              alias k3s-down='sudo systemctl stop k3s; sudo /usr/local/bin/k3s-killall.sh >/dev/null'
+              alias k3s-status='systemctl is-active k3s; kubectl --context k3s get nodes 2>/dev/null'
+
+              # Senha inicial do usuário admin do Argo CD
+              argocd-pass() {
+                kubectl --context k3s -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d
+                echo
+              }
+
+              # Interface do Argo CD em https://localhost:8080 (abre também no navegador do Windows)
+              argocd-ui() {
+                echo "https://localhost:8080 · usuário admin · senha: $(argocd-pass)"
+                kubectl --context k3s -n argocd port-forward svc/argocd-server 8080:443
+              }
+
+              # Login do CLI do Argo CD sem port-forward (usa a API do cluster)
+              alias argocd-login='argocd login --core && kubectl config set-context --current --namespace argocd'
+
+              # Dashboard do Argo Rollouts em http://localhost:3100
+              alias rollouts-ui='kubectl argo rollouts dashboard'
+              # Grafana (add-on kube-prometheus-stack) em http://localhost:3000 · admin/admin
+              alias grafana-ui='kubectl --context k3s -n monitoring port-forward svc/kube-prometheus-stack-grafana 3000:80'
+
+              # --- Terraform --------------------------------------------------------------
+              alias tf='terraform'
+              alias tfl='tflint --recursive'
+
+              # --- Clouds: troca de conta com fzf -------------------------------------------
+              azlogin() { az login --use-device-code "$@"; }
+
+              awsp() {
+                local p
+                p=$(aws configure list-profiles | fzf --prompt='AWS profile> ') || return
+                export AWS_PROFILE=$p
+                echo "AWS_PROFILE=$p"
+              }
+
+              azsub() {
+                local s
+                s=$(az account list --query '[].[name,id]' -o tsv | fzf --prompt='Azure subscription> ' | cut -f2) || return
+                az account set --subscription "$s" && az account show --query name -o tsv
+              }
+
+              gcpp() {
+                local p
+                p=$(gcloud projects list --format='value(projectId)' | fzf --prompt='GCP project> ') || return
+                gcloud config set project "$p"
+              }
+
+              # --- Python -----------------------------------------------------------------
+              alias va='source .venv/bin/activate'
+              alias mkvenv='python3 -m venv .venv && source .venv/bin/activate'
+
+              # Ativa o venv do Ansible de qualquer pasta (~/.venvs/ansible ou o antigo ~/pyenv)
+              ansible-env() {
+                local v
+                for v in ~/.venvs/ansible ~/pyenv; do
+                  [[ -r $v/bin/activate ]] && { source $v/bin/activate; return; }
+                done
+                echo "venv do Ansible não encontrado (~/.venvs/ansible ou ~/pyenv)" >&2
+                return 1
+              }
+
+              # Comandos do Ansible sem ativar o venv antes: "ansible" sozinho entra no venv;
+              # com argumentos (e os demais comandos), entra no venv e já executa
+              _ansible_venv() { [[ -x $VIRTUAL_ENV/bin/ansible ]] || ansible-env; }
+              ansible()          { _ansible_venv || return; if (( $# )); then command ansible "$@"; fi; }
+              ansible-playbook() { _ansible_venv && command ansible-playbook "$@"; }
+              ansible-galaxy()   { _ansible_venv && command ansible-galaxy "$@"; }
+              ansible-vault()    { _ansible_venv && command ansible-vault "$@"; }
+              ansible-doc()      { _ansible_venv && command ansible-doc "$@"; }
+
+        - name: Configurar git (defaults e delta como pager)
+          tags: [git]
+          community.general.git_config:
+            name: "{{ item.key }}"
+            value: "{{ item.value }}"
+            scope: global
+          loop: "{{ git_global_config | dict2items }}"
+
+        - name: Configurar nome e e-mail do git
+          tags: [git]
+          community.general.git_config:
+            name: "{{ item.key }}"
+            value: "{{ item.value }}"
+            scope: global
+          loop:
+            - {key: user.name, value: "{{ git_user_name }}"}
+            - {key: user.email, value: "{{ git_user_email }}"}
+          when: item.value | length > 0
+
+        - name: Instalar Claude Code
+          tags: [tools, claude-code]
+          ansible.builtin.shell: curl -fsSL https://claude.ai/install.sh | bash
+          args:
+            executable: /bin/bash
+            creates: "{{ target_home }}/.local/bin/claude"
+          environment:
+            HOME: "{{ target_home }}"
+
+        - name: Instalar ferramentas Python isoladas via pipx
+          tags: [tools]
+          community.general.pipx:
+            name: "{{ item }}"
+            state: present
+          loop: "{{ pipx_packages }}"
+
+    - name: Pós-configuração do sistema
+      become: true
+      block:
+        - name: Definir zsh como shell padrão
+          tags: [shell]
+          ansible.builtin.user:
+            name: "{{ target_user }}"
+            shell: /usr/bin/zsh
+
+        - name: Limpar pacotes desnecessários
+          tags: [base]
+          ansible.builtin.apt:
+            autoclean: true
+            autoremove: true
+
+    - name: Mensagem final
+      tags: [always]
+      ansible.builtin.debug:
+        msg:
+          - "Configuração concluída!"
+          - "Próximos passos:"
+          - "  1. No PowerShell do Windows: wsl --shutdown  (ativa systemd e o grupo docker)"
+          - "  2. Abra o terminal de novo e rode: p10k configure"
+          - "  3. Logins: gh auth login | az login | aws configure sso | gcloud init"
+          - "Customizações pessoais do shell: ~/.zshrc.local"
+          - >-
+            {{ 'Lab k3s: k3s-up / k3s-down · Argo CD: argocd-ui (https://localhost:8080)'
+               if k3s_lab | bool
+               else 'Lab k3s + Argo CD: rode de novo com --tags k3s -e k3s_lab=true' }}
+          - "Script desenvolvido por Aleon Chagas"
+
+  handlers:
+    - name: Reiniciar Docker
+      become: true
+      ansible.builtin.systemd_service:
+        name: docker
+        state: restarted
+        daemon_reload: true
+      when: ansible_facts['service_mgr'] == 'systemd'

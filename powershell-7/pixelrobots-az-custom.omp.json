@@ -1,0 +1,133 @@
+{
+  "$schema": "https://raw.githubusercontent.com/JanDeDobbeleer/oh-my-posh/main/themes/schema.json",
+  "version": 4,
+  "final_space": true,
+  "console_title_template": "{{ .Shell }} :: {{ .Folder }}",
+  "blocks": [
+    {
+      "type": "prompt",
+      "alignment": "left",
+      "segments": [
+        {
+          "type": "time",
+          "style": "plain",
+          "foreground": "#ffffff",
+          "template": "[\uf073 {{ .CurrentDate | date .Format }}]",
+          "options": {
+            "time_format": "3:04:05 PM -07"
+          }
+        },
+        {
+          "type": "sysinfo",
+          "style": "plain",
+          "foreground": "#ffffff",
+          "template": "[\ue266 RAM: {{ div (sub .PhysicalTotalMemory .PhysicalFreeMemory) 1073741824 }}/{{ div .PhysicalTotalMemory 1073741824 }}GB]"
+        },
+        {
+          "type": "kubectl",
+          "style": "plain",
+          "foreground": "#000000",
+          "background": "#ffea00",
+          "template": " \udb84\udcfe {{ .Context }}{{ if .Namespace }} :: {{ .Namespace }}{{ end }} "
+        },
+        {
+          "type": "gcp",
+          "style": "plain",
+          "foreground": "#ffffff",
+          "template": "[\uf1a0 <#ffff00>{{ .Project }}</> :: <#ffff00>{{ .Account }}</>]"
+        },
+        {
+          "type": "az",
+          "style": "powerline",
+          "powerline_symbol": "\ue0b0",
+          "foreground": "#000000",
+          "background": "#008ad7",
+          "template": " \uebd8 {{ .Name }} [ {{ .Origin }} ] ",
+          "options": {
+            "source": "cli"
+          }
+        },
+        {
+          "type": "aws",
+          "style": "powerline",
+          "powerline_symbol": "",
+          "foreground": "#000000",
+          "background": "#ffa400",
+          "template": " \udb83\ude0f {{ .Profile }}{{ if .Region }}@{{ .Region }}{{ end }}",
+          "options": {
+            "display_default": true
+          }
+        }
+      ]
+    },
+    {
+      "type": "prompt",
+      "alignment": "left",
+      "newline": true,
+      "segments": [
+        {
+          "type": "path",
+          "style": "plain",
+          "foreground": "#ffffff",
+          "template": "\u2523[\uf115 {{ .Path }}]",
+          "options": {
+            "style": "full",
+            "home_icon": "~"
+          }
+        },
+        {
+          "type": "git",
+          "style": "plain",
+          "foreground": "#ffa5d8",
+          "template": "[<#ffffff>{{ .UpstreamIcon }}</>{{ .HEAD }}{{ .BranchStatus }}{{ if .Working.Changed }} <#ffffff>\uf044</> {{ .Working.String }}{{ end }}{{ if and (.Working.Changed) (.Staging.Changed) }} |{{ end }}{{ if .Staging.Changed }} <#ffffff>\uf046</> {{ .Staging.String }}{{ end }}{{ if gt .StashCount 0 }} <#ffffff>\ueb4b</> {{ .StashCount }}{{ end }}]",
+          "options": {
+            "fetch_status": true,
+            "fetch_stash_count": true,
+            "fetch_upstream_icon": true,
+            "branch_icon": "\ue0a0",
+            "github_icon": "\uf408 ",
+            "gitlab_icon": "\uf296 ",
+            "bitbucket_icon": "\uf171 ",
+            "azure_devops_icon": "\uebe8 ",
+            "git_icon": "\ue5fb ",
+            "branch_identical_icon": "\u2261",
+            "branch_gone_icon": "\u2262",
+            "branch_ahead_icon": "\u2191",
+            "branch_behind_icon": "\u2193"
+          }
+        }
+      ]
+    },
+    {
+      "type": "prompt",
+      "alignment": "left",
+      "newline": true,
+      "segments": [
+        {
+          "type": "text",
+          "style": "plain",
+          "foreground": "#ffffff",
+          "template": "\u2514\u2500"
+        },
+        {
+          "type": "root",
+          "style": "plain",
+          "foreground": "#ffff00",
+          "template": "[#]"
+        },
+        {
+          "type": "status",
+          "style": "plain",
+          "foreground": "#ffa5d8",
+          "template": "[<#ffffff>\uea6c</> Error, check your command]"
+        },
+        {
+          "type": "text",
+          "style": "plain",
+          "foreground": "#ffffff",
+          "template": ">"
+        }
+      ]
+    }
+  ]
+}

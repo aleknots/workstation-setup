@@ -1,0 +1,1296 @@
+- name: Configuração DevOps/SRE Ubuntu 26.04 LTS Desktop
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: true
+
+  vars:
+    ansible_become_flags: "-H -S"
+    ubuntu_version: "{{ ansible_facts['distribution_version'] }}"
+    ubuntu_codename: "{{ ansible_facts['distribution_release'] }}"
+    keyrings_dir: /etc/apt/keyrings
+    kubernetes_version: "v1.37"
+    # Impressão digital da chave "Anthropic Claude Code Release Signing"
+    claude_desktop_fingerprint: 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+    # Mesmo caminho que o pacote usa: duas fontes do mesmo repositório com
+    # Signed-By diferentes fazem o apt update falhar.
+    claude_desktop_keyring: /usr/share/keyrings/claude-desktop-archive-keyring.asc
+    fuse_package: libfuse2t64
+
+    # Docker, HashiCorp e Azure CLI publicam a suite "resolute" (26.04);
+    # PowerShell e mongosh ainda só estão disponíveis na suite da LTS 24.04.
+    lts_suite: resolute
+    legacy_lts_suite: noble
+
+    target_user: >-
+      {{
+        ansible_facts['env']['SUDO_USER']
+        | default(ansible_facts['user_id'], true)
+      }}
+    target_home: "/home/{{ target_user }}"
+    target_uid: ""
+
+    is_wsl: >-
+      {{
+        (
+          ansible_facts.virtualization_type | default('') | lower == 'wsl'
+        )
+        or
+        (
+          ansible_facts.kernel | default('') | lower is search('microsoft')
+        )
+      }}
+
+    configure_passwordless_sudo: false
+    configure_gnome_app_folders: true
+
+    # k3s fica instalado mas parado; suba com "sudo systemctl start k3s".
+    # Com true, ele sobe no boot (consome ~500 MB de RAM e usa as portas 80/443/6443).
+    k3s_enable_on_boot: false
+    k3s_channel: stable
+
+    gnome_app_folders:
+      - id: devops
+        name: DevOps
+        patterns:
+          - /usr/share/applications/code.desktop
+          - /usr/share/applications/antigravity.desktop
+          - /usr/share/applications/com.anthropic.Claude.desktop
+          - /usr/share/applications/sublime_text.desktop
+          - /usr/share/applications/google-chrome.desktop
+          - /var/lib/snapd/desktop/applications/bruno_bruno.desktop
+      - id: cloud
+        name: Cloud
+        patterns:
+          - /var/lib/snapd/desktop/applications/slack_slack.desktop
+          - /var/lib/snapd/desktop/applications/notion-desktop_notion-desktop.desktop
+          - /var/lib/snapd/desktop/applications/storage-explorer_storage-explorer.desktop
+      - id: remote
+        name: Remote Access
+        patterns:
+          - /usr/share/applications/remote-viewer.desktop
+          - /usr/share/applications/org.gnome.Connections.desktop
+      - id: media
+        name: Media
+        patterns:
+          - /usr/share/applications/obs-studio.desktop
+          - /usr/share/applications/vlc.desktop
+          - /usr/share/applications/flameshot.desktop
+
+    # Uma ferramenta por função (mesmas listas do ubuntu-26.04-wsl2).
+    base_packages:
+      - ca-certificates
+      - gpg
+      - build-essential
+      - software-properties-common   # add-apt-repository (habilita o universe)
+      - python3-debian   # usado pelo módulo deb822_repository
+      - python3-venv     # venvs (com pip próprio) e pipx
+      - pipx
+      - zsh
+
+    common_util_packages:
+      # shell e produtividade
+      - bat
+      - command-not-found
+      - direnv
+      - entr
+      - eza
+      - fd-find
+      - fzf
+      - git
+      - git-delta
+      - jq
+      - plocate
+      - pv
+      - ripgrep
+      - tmux
+      - tree
+      - vim
+      - zoxide
+      # monitoramento e troubleshooting
+      - btop
+      - fastfetch
+      - iftop
+      - iotop
+      - lsof
+      - ncdu
+      - strace
+      - sysstat
+      # rede (ip/ss vêm do iproute2, já instalado no sistema)
+      - bind9-dnsutils
+      - curl
+      - ipcalc
+      - iputils-ping
+      - mtr
+      - netcat-openbsd
+      - nmap
+      - openssh-client
+      - rsync
+      - socat
+      - speedtest-cli
+      - tcpdump
+      - traceroute
+      - wget
+      - whois
+      # lint, segredos e kubernetes
+      - age
+      - kubectx   # kubectx e kubens com completions de zsh/bash e modo fzf
+      - shellcheck
+      - yamllint
+      # clientes de banco
+      - mysql-client
+      - postgresql-client
+      # arquivos
+      - unzip
+      - zip
+
+    ubuntu_desktop_packages:
+      - "{{ fuse_package }}"   # necessário para AppImages (Rclone Browser)
+      - xclip
+      - gnome-browser-connector
+      - flameshot
+      - fonts-firacode
+      - gnome-shell-extension-manager
+      - gnome-tweaks
+      - obs-studio
+      - tilix
+      - vlc
+
+  pre_tasks:
+    - name: Display detected distribution details
+      ansible.builtin.debug:
+        msg:
+          - "Distribution: {{ ansible_facts['distribution'] | default('N/A') }}"
+          - "Version: {{ ubuntu_version }}"
+          - "Codename: {{ ubuntu_codename }}"
+          - "Is WSL: {{ is_wsl }}"
+
+    - name: Validate Ubuntu 26.04 Desktop
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['distribution'] == 'Ubuntu'
+          - ubuntu_version is match('^26\.04')
+          - not is_wsl
+        fail_msg: >-
+          Este playbook é apenas para Ubuntu 26.04 Desktop.
+          Detectado: {{ ansible_facts['distribution'] | default('') }} {{ ubuntu_version | default('') }}
+
+    # O 26.04 usa sudo-rs por padrão; o sudo clássico (sudo.ws) evita
+    # incompatibilidades com o prompt de senha do Ansible.
+    - name: Verificar se o sudo clássico está disponível
+      ansible.builtin.stat:
+        path: /usr/bin/sudo.ws
+      register: classic_sudo
+
+    - name: Usar o sudo clássico no become
+      ansible.builtin.set_fact:
+        ansible_become_exe: sudo.ws
+      when: classic_sudo.stat.exists
+
+    - name: Ensure keyrings directory exists
+      ansible.builtin.file:
+        path: "{{ keyrings_dir }}"
+        state: directory
+        mode: "0755"
+      become: true
+
+    - name: Garantir que o diretório bin local do usuário existe
+      ansible.builtin.file:
+        path: "{{ target_home }}/.local/bin"
+        state: directory
+        mode: "0755"
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+
+    - name: Obter UID do usuário destino
+      ansible.builtin.command: "id -u {{ target_user }}"
+      register: target_uid_cmd
+      changed_when: false
+
+    - name: Definir fato com o UID do usuário destino
+      ansible.builtin.set_fact:
+        target_uid: "{{ target_uid_cmd.stdout }}"
+
+    - name: Ensure Universe repository is enabled
+      ansible.builtin.command: add-apt-repository universe -y
+      register: universe_repo
+      changed_when: "'already enabled' not in (universe_repo.stdout | default(''))"
+      failed_when: false
+      become: true
+
+    - name: Proteger pacotes essenciais da sessão GNOME
+      ansible.builtin.apt:
+        name:
+          - ubuntu-session
+          - gdm3
+          - gnome-shell
+        state: present
+        update_cache: true
+      become: true
+
+  tasks:
+    - name: Provisionamento em nível de sistema
+      become: true
+      block:
+        - name: Instalar pacotes base, utilitários e de desktop
+          ansible.builtin.apt:
+            name: "{{ base_packages + common_util_packages + ubuntu_desktop_packages }}"
+            state: present
+            update_cache: true
+
+        - name: Atualizar todos os pacotes do sistema
+          ansible.builtin.apt:
+            upgrade: dist
+
+        - name: Criar atalhos bat e fd (o Ubuntu instala como batcat e fdfind)
+          ansible.builtin.file:
+            src: "/usr/bin/{{ item.src }}"
+            dest: "/usr/local/bin/{{ item.dest }}"
+            state: link
+          loop:
+            - {src: batcat, dest: bat}
+            - {src: fdfind, dest: fd}
+          # No --check os pacotes não são instalados de fato, então o alvo ainda não existe
+          ignore_errors: "{{ ansible_check_mode }}"
+
+        - name: Instalar yq
+          ansible.builtin.get_url:
+            url: https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64
+            dest: /usr/local/bin/yq
+            mode: "0755"
+            timeout: 60
+          register: yq_download
+          retries: 3
+          delay: 5
+          until: yq_download is succeeded
+
+        - name: Instalar Rclone
+          block:
+            - name: Verificar se o Rclone está instalado
+              ansible.builtin.command: dpkg-query -W rclone
+              register: rclone_check
+              changed_when: false
+              failed_when: false
+
+            - name: Baixar pacote do Rclone
+              ansible.builtin.get_url:
+                url: https://downloads.rclone.org/rclone-current-linux-amd64.deb
+                dest: /tmp/rclone.deb
+              when: rclone_check.rc != 0
+
+            - name: Instalar pacote do Rclone
+              ansible.builtin.apt:
+                deb: /tmp/rclone.deb
+              when: rclone_check.rc != 0
+
+          always:
+            - name: Remove temporary package do Rclone
+              ansible.builtin.file:
+                path: /tmp/rclone.deb
+                state: absent
+
+        - name: Configure repository Microsoft e instalar PowerShell
+          block:
+            - name: Baixar chave da Microsoft
+              ansible.builtin.get_url:
+                url: https://packages.microsoft.com/keys/microsoft.asc
+                dest: "{{ keyrings_dir }}/microsoft.asc"
+                mode: "0644"
+
+            - name: Converter chave da Microsoft para o formato gpg
+              ansible.builtin.command: >
+                gpg --dearmor
+                --yes
+                --output {{ keyrings_dir }}/microsoft.gpg
+                {{ keyrings_dir }}/microsoft.asc
+              args:
+                creates: "{{ keyrings_dir }}/microsoft.gpg"
+
+            - name: Add repository da Microsoft
+              ansible.builtin.deb822_repository:
+                name: microsoft-prod
+                types: deb
+                uris: https://packages.microsoft.com/ubuntu/24.04/prod
+                suites: "{{ legacy_lts_suite }}"
+                components: main
+                signed_by: "{{ keyrings_dir }}/microsoft.gpg"
+                architectures: amd64
+                state: present
+
+            - name: Instalar PowerShell
+              ansible.builtin.apt:
+                name: powershell
+                state: present
+                update_cache: true
+
+        - name: Configurar repositório Azure CLI e instalar Azure CLI
+          block:
+            - name: Add repository do Azure CLI
+              ansible.builtin.deb822_repository:
+                name: azure-cli
+                types: deb
+                uris: https://packages.microsoft.com/repos/azure-cli/
+                suites: "{{ lts_suite }}"
+                components: main
+                signed_by: "{{ keyrings_dir }}/microsoft.gpg"
+                architectures: amd64
+                state: present
+
+            - name: Instalar Azure CLI
+              ansible.builtin.apt:
+                name: azure-cli
+                state: present
+                update_cache: true
+
+        # Baixa o kubelogin direto da release (como no WSL). O "az aks install-cli"
+        # instalava também um segundo kubectl em /usr/local/bin, que sombreava o do apt.
+        - name: Instalar kubelogin
+          block:
+            - name: Remover kubectl duplicado instalado pelo az aks install-cli
+              ansible.builtin.file:
+                path: /usr/local/bin/kubectl
+                state: absent
+
+            - name: Verificar se o kubelogin está instalado
+              ansible.builtin.stat:
+                path: /usr/local/bin/kubelogin
+              register: kubelogin_bin
+
+            - name: Criar diretório temporário do kubelogin
+              ansible.builtin.file:
+                path: /tmp/kubelogin
+                state: directory
+                mode: "0755"
+              when: not kubelogin_bin.stat.exists
+
+            - name: Baixar e extrair o kubelogin
+              ansible.builtin.unarchive:
+                src: https://github.com/Azure/kubelogin/releases/latest/download/kubelogin-linux-amd64.zip
+                dest: /tmp/kubelogin
+                remote_src: true
+              when: not kubelogin_bin.stat.exists
+
+            - name: Copiar binário do kubelogin
+              ansible.builtin.copy:
+                src: /tmp/kubelogin/bin/linux_amd64/kubelogin
+                dest: /usr/local/bin/kubelogin
+                mode: "0755"
+                remote_src: true
+              when: not kubelogin_bin.stat.exists
+
+          always:
+            - name: Remover arquivos temporários do kubelogin
+              ansible.builtin.file:
+                path: /tmp/kubelogin
+                state: absent
+
+        - name: Instalar AWS CLI v2
+          block:
+            - name: Verificar se o AWS CLI está instalado
+              ansible.builtin.stat:
+                path: /usr/local/bin/aws
+              register: aws_bin
+
+            - name: Baixar arquivo compactado do AWS CLI
+              ansible.builtin.get_url:
+                url: https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+                dest: /tmp/awscliv2.zip
+              when: not aws_bin.stat.exists
+
+            - name: Extrair arquivo compactado do AWS CLI
+              ansible.builtin.unarchive:
+                src: /tmp/awscliv2.zip
+                dest: /tmp
+                remote_src: true
+              when: not aws_bin.stat.exists
+
+            - name: Instalar AWS CLI
+              ansible.builtin.command: /tmp/aws/install --update
+              args:
+                creates: /usr/local/bin/aws
+
+          always:
+            - name: Remove temporary files do AWS CLI
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: absent
+              loop:
+                - /tmp/awscliv2.zip
+                - /tmp/aws
+
+        - name: Configure repository HashiCorp e instalar Terraform
+          block:
+            - name: Baixar chave da HashiCorp
+              ansible.builtin.get_url:
+                url: https://apt.releases.hashicorp.com/gpg
+                dest: "{{ keyrings_dir }}/hashicorp-archive-keyring.asc"
+                mode: "0644"
+
+            - name: Converter chave da HashiCorp para o formato gpg
+              ansible.builtin.command: >
+                gpg --dearmor
+                --yes
+                --output {{ keyrings_dir }}/hashicorp-archive-keyring.gpg
+                {{ keyrings_dir }}/hashicorp-archive-keyring.asc
+              args:
+                creates: "{{ keyrings_dir }}/hashicorp-archive-keyring.gpg"
+
+            - name: Add repository da HashiCorp
+              ansible.builtin.deb822_repository:
+                name: hashicorp
+                types: deb
+                uris: https://apt.releases.hashicorp.com
+                suites: "{{ lts_suite }}"
+                components: main
+                signed_by: "{{ keyrings_dir }}/hashicorp-archive-keyring.gpg"
+                state: present
+
+            - name: Instalar Terraform
+              ansible.builtin.apt:
+                name: terraform
+                state: present
+                update_cache: true
+
+        - name: Configure repository Kubernetes e instalar kubectl
+          block:
+            - name: Download repository key Kubernetes
+              ansible.builtin.get_url:
+                url: https://pkgs.k8s.io/core:/stable:/{{ kubernetes_version }}/deb/Release.key
+                dest: "{{ keyrings_dir }}/kubernetes-apt-keyring.asc"
+                mode: "0644"
+
+            - name: Converter chave do Kubernetes para o formato gpg
+              ansible.builtin.command: >
+                gpg --dearmor
+                --yes
+                --output {{ keyrings_dir }}/kubernetes-apt-keyring.gpg
+                {{ keyrings_dir }}/kubernetes-apt-keyring.asc
+              args:
+                creates: "{{ keyrings_dir }}/kubernetes-apt-keyring.gpg"
+
+            - name: Add repository do Kubernetes
+              ansible.builtin.deb822_repository:
+                name: kubernetes
+                types: deb
+                uris: "https://pkgs.k8s.io/core:/stable:/{{ kubernetes_version }}/deb/"
+                suites: /
+                signed_by: "{{ keyrings_dir }}/kubernetes-apt-keyring.gpg"
+                state: present
+
+            - name: Instalar kubectl
+              ansible.builtin.apt:
+                name: kubectl
+                state: present
+                update_cache: true
+
+        - name: Instalar ferramentas auxiliares do Kubernetes
+          block:
+            - name: Instalar K9s
+              ansible.builtin.unarchive:
+                src: https://github.com/derailed/k9s/releases/latest/download/k9s_Linux_amd64.tar.gz
+                dest: "{{ target_home }}/.local/bin"
+                remote_src: true
+                include:
+                  - k9s
+                creates: "{{ target_home }}/.local/bin/k9s"
+                mode: "0755"
+                owner: "{{ target_user }}"
+                group: "{{ target_user }}"
+
+            - name: Remover Kind (substituído pelo k3s)
+              ansible.builtin.file:
+                path: /usr/local/bin/kind
+                state: absent
+
+            # kubectx/kubens vêm do pacote apt (common_util_packages), com completions
+            # de zsh/bash; remove a instalação antiga via git, que sombreava a do apt no PATH.
+            - name: Remover kubectx antigo instalado via git
+              ansible.builtin.file:
+                path: "{{ item }}"
+                state: absent
+              loop:
+                - /usr/local/bin/kubectx
+                - /usr/local/bin/kubens
+                - /opt/kubectx
+
+        - name: Instalar e configurar k3s
+          tags:
+            - k3s
+          block:
+            - name: Criar diretório de configuração do k3s
+              ansible.builtin.file:
+                path: /etc/rancher/k3s
+                state: directory
+                mode: "0755"
+
+            # O kubeconfig fica legível só pelo root e pelo grupo do usuário destino
+            - name: Configurar k3s
+              ansible.builtin.copy:
+                dest: /etc/rancher/k3s/config.yaml
+                mode: "0644"
+                content: |
+                  write-kubeconfig-mode: "0640"
+                  write-kubeconfig-group: "{{ target_user }}"
+
+            # Não sobrescreve o kubectl já instalado; cria só os links crictl e ctr
+            - name: Instalar k3s
+              ansible.builtin.shell: curl -sfL https://get.k3s.io | sh -
+              args:
+                executable: /bin/bash
+                creates: /usr/local/bin/k3s
+              environment:
+                INSTALL_K3S_CHANNEL: "{{ k3s_channel }}"
+                INSTALL_K3S_SKIP_ENABLE: "true"
+                INSTALL_K3S_SKIP_START: "true"
+
+            - name: Definir se o k3s sobe no boot
+              ansible.builtin.systemd_service:
+                name: k3s
+                enabled: "{{ k3s_enable_on_boot | bool }}"
+                state: "{{ 'started' if k3s_enable_on_boot | bool else omit }}"
+              # No --check o k3s não é instalado de fato, então o serviço ainda não existe
+              ignore_errors: "{{ ansible_check_mode }}"
+
+        - name: Configure repository MongoDB e instalar ferramentas
+          block:
+            - name: Baixar chave do MongoDB
+              ansible.builtin.get_url:
+                url: https://pgp.mongodb.com/server-8.0.asc
+                dest: "{{ keyrings_dir }}/mongodb-server-8.0.asc"
+                mode: "0644"
+
+            - name: Converter chave do MongoDB para o formato gpg
+              ansible.builtin.command: >
+                gpg --dearmor
+                --yes
+                --output {{ keyrings_dir }}/mongodb-server-8.0.gpg
+                {{ keyrings_dir }}/mongodb-server-8.0.asc
+              args:
+                creates: "{{ keyrings_dir }}/mongodb-server-8.0.gpg"
+
+            - name: Add repository do MongoDB
+              ansible.builtin.deb822_repository:
+                name: mongodb-org-8.0
+                types: deb
+                uris: https://repo.mongodb.org/apt/ubuntu
+                suites: "{{ legacy_lts_suite }}/mongodb-org/8.0"
+                components: multiverse
+                signed_by: "{{ keyrings_dir }}/mongodb-server-8.0.gpg"
+                architectures: amd64
+                state: present
+
+            - name: Instalar ferramentas do MongoDB e mongosh
+              ansible.builtin.apt:
+                name:
+                  - mongodb-database-tools
+                  - mongodb-mongosh
+                state: present
+                update_cache: true
+
+        - name: Configure repository Docker e instalar Docker
+          block:
+            - name: Baixar chave do Docker
+              ansible.builtin.get_url:
+                url: https://download.docker.com/linux/ubuntu/gpg
+                dest: "{{ keyrings_dir }}/docker.asc"
+                mode: "0644"
+
+            - name: Converter chave do Docker para o formato gpg
+              ansible.builtin.command: >
+                gpg --dearmor
+                --yes
+                --output {{ keyrings_dir }}/docker.gpg
+                {{ keyrings_dir }}/docker.asc
+              args:
+                creates: "{{ keyrings_dir }}/docker.gpg"
+
+            - name: Add repository do Docker
+              ansible.builtin.deb822_repository:
+                name: docker
+                types: deb
+                uris: https://download.docker.com/linux/ubuntu
+                suites: "{{ ubuntu_codename }}"
+                components: stable
+                signed_by: "{{ keyrings_dir }}/docker.gpg"
+                architectures: amd64
+                state: present
+
+            - name: Instalar pacotes do Docker
+              ansible.builtin.apt:
+                name:
+                  - docker-ce
+                  - docker-ce-cli
+                  - containerd.io
+                  - docker-compose-plugin
+                  - docker-buildx-plugin
+                state: present
+                update_cache: true
+
+            - name: Garantir que o grupo docker existe
+              ansible.builtin.group:
+                name: docker
+                state: present
+
+            - name: Habilitar e iniciar serviço do Docker
+              ansible.builtin.service:
+                name: docker
+                enabled: true
+                state: started
+
+            - name: Adicionar usuário destino ao grupo docker
+              ansible.builtin.user:
+                name: "{{ target_user }}"
+                groups: docker
+                append: true
+
+            - name: Instalar Vagrant
+              block:
+                - name: Verificar se o Vagrant está instalado
+                  ansible.builtin.command: dpkg-query -W vagrant
+                  register: vagrant_check
+                  changed_when: false
+                  failed_when: false
+
+                - name: Baixar pacote do Vagrant
+                  ansible.builtin.get_url:
+                    url: https://releases.hashicorp.com/vagrant/2.4.9/vagrant_2.4.9-1_amd64.deb
+                    dest: /tmp/vagrant.deb
+                    mode: "0644"
+                    timeout: 120
+                    force: true
+                  register: vagrant_download
+                  retries: 5
+                  delay: 10
+                  until: vagrant_download is succeeded
+                  when: vagrant_check.rc != 0
+
+                - name: Instalar Vagrant package
+                  ansible.builtin.apt:
+                    deb: /tmp/vagrant.deb
+                    fail_on_autoremove: true
+                  when: vagrant_check.rc != 0
+
+              always:
+                - name: Remove temporary package do Vagrant
+                  ansible.builtin.file:
+                    path: /tmp/vagrant.deb
+                    state: absent
+
+        - name: Instalar Helm, Flux, Argo CD CLI e GitHub CLI
+          block:
+            - name: Instalar Helm
+              ansible.builtin.shell: curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+              args:
+                creates: /usr/local/bin/helm
+
+            - name: Instalar Flux CLI
+              ansible.builtin.shell: curl -fsSL https://fluxcd.io/install.sh | bash
+              args:
+                creates: /usr/local/bin/flux
+
+            - name: Instalar Argo CD CLI
+              ansible.builtin.get_url:
+                url: https://github.com/argoproj/argo-cd/releases/latest/download/argocd-linux-amd64
+                dest: /usr/local/bin/argocd
+                mode: "0755"
+
+            - name: Baixar chave do GitHub CLI
+              ansible.builtin.get_url:
+                url: https://cli.github.com/packages/githubcli-archive-keyring.gpg
+                dest: "{{ keyrings_dir }}/githubcli-archive-keyring.gpg"
+                mode: "0644"
+
+            - name: Add repository do GitHub CLI
+              ansible.builtin.deb822_repository:
+                name: github-cli
+                types: deb
+                uris: https://cli.github.com/packages
+                suites: stable
+                components: main
+                signed_by: "{{ keyrings_dir }}/githubcli-archive-keyring.gpg"
+                architectures: amd64
+                state: present
+
+            - name: Instalar GitHub CLI
+              ansible.builtin.apt:
+                name: gh
+                state: present
+                update_cache: true
+
+        # A loja do snap às vezes responde "no snap found" para um snap que existe;
+        # o módulo trata isso como erro, então cada snap tem novas tentativas.
+        - name: Instalar Google Cloud CLI via Snap
+          community.general.snap:
+            name: google-cloud-cli
+            classic: true
+          register: gcloud_snap
+          retries: 3
+          delay: 10
+          until: gcloud_snap is succeeded
+
+        - name: Instalar stack KVM
+          block:
+            - name: Instalar pacotes KVM
+              ansible.builtin.apt:
+                name:
+                  - qemu-system-x86
+                  - libvirt-daemon-system
+                  - libvirt-clients
+                  - virtinst
+                  - bridge-utils
+                  - virt-manager
+                state: present
+
+            - name: Adicionar usuário destino aos grupos kvm e libvirt
+              ansible.builtin.user:
+                name: "{{ target_user }}"
+                groups:
+                  - kvm
+                  - libvirt
+                append: true
+
+        - name: Instalar Google Chrome
+          block:
+            - name: Baixar chave do Google Chrome
+              ansible.builtin.get_url:
+                url: https://dl.google.com/linux/linux_signing_key.pub
+                dest: "{{ keyrings_dir }}/google-chrome.asc"
+                mode: "0644"
+
+            - name: Converter chave do Google Chrome para o formato gpg
+              ansible.builtin.command: >
+                gpg --dearmor
+                --yes
+                --output {{ keyrings_dir }}/google-chrome.gpg
+                {{ keyrings_dir }}/google-chrome.asc
+              args:
+                creates: "{{ keyrings_dir }}/google-chrome.gpg"
+
+            - name: Add repository do Google Chrome
+              ansible.builtin.deb822_repository:
+                name: google-chrome
+                types: deb
+                uris: https://dl.google.com/linux/chrome/deb/
+                suites: stable
+                components: main
+                signed_by: "{{ keyrings_dir }}/google-chrome.gpg"
+                architectures: amd64
+                state: present
+
+            - name: Instalar Google Chrome
+              ansible.builtin.apt:
+                name: google-chrome-stable
+                state: present
+                update_cache: true
+
+        - name: Instalar Sublime Text
+          block:
+            - name: Baixar chave do Sublime Text
+              ansible.builtin.get_url:
+                url: https://download.sublimetext.com/sublimehq-pub.gpg
+                dest: "{{ keyrings_dir }}/sublimehq.asc"
+                mode: "0644"
+
+            - name: Converter chave do Sublime Text para o formato gpg
+              ansible.builtin.command: >
+                gpg --dearmor
+                --yes
+                --output {{ keyrings_dir }}/sublimehq.gpg
+                {{ keyrings_dir }}/sublimehq.asc
+              args:
+                creates: "{{ keyrings_dir }}/sublimehq.gpg"
+
+            - name: Add repository do Sublime Text
+              ansible.builtin.deb822_repository:
+                name: sublime-text
+                types: deb
+                uris: https://download.sublimetext.com/
+                suites: apt/stable/
+                signed_by: "{{ keyrings_dir }}/sublimehq.gpg"
+                state: present
+
+            - name: Instalar Sublime Text
+              ansible.builtin.apt:
+                name: sublime-text
+                state: present
+                update_cache: true
+
+        - name: Instalar Visual Studio Code
+          block:
+            - name: Add repository do Visual Studio Code
+              ansible.builtin.deb822_repository:
+                name: vscode
+                types: deb
+                uris: https://packages.microsoft.com/repos/code
+                suites: stable
+                components: main
+                signed_by: "{{ keyrings_dir }}/microsoft.gpg"
+                architectures: amd64
+                state: present
+
+            - name: Instalar Visual Studio Code
+              ansible.builtin.apt:
+                name: code
+                state: present
+                update_cache: true
+
+        # Claude Desktop (beta Linux) pelo repositório apt oficial da Anthropic. A chave
+        # só é usada depois de conferida a impressão digital publicada na documentação.
+        # O pacote registra o próprio repositório, mas não duplica uma entrada já existente.
+        - name: Instalar Claude Desktop
+          tags: [claude-desktop]
+          block:
+            - name: Baixar chave do repositório do Claude Desktop
+              ansible.builtin.get_url:
+                url: https://downloads.claude.ai/claude-desktop/key.asc
+                dest: "{{ claude_desktop_keyring }}"
+                mode: "0644"
+
+            - name: Ler impressão digital da chave do Claude Desktop
+              ansible.builtin.command: gpg --show-keys --with-colons "{{ claude_desktop_keyring }}"
+              register: claude_desktop_key
+              changed_when: false
+
+            - name: Conferir impressão digital da chave do Claude Desktop
+              ansible.builtin.assert:
+                that:
+                  - "'fpr:::::::::' ~ claude_desktop_fingerprint ~ ':' in claude_desktop_key.stdout"
+                fail_msg: "Chave do repositório do Claude Desktop com impressão digital inesperada."
+                quiet: true
+
+            - name: Adicionar repositório do Claude Desktop
+              ansible.builtin.deb822_repository:
+                name: claude-desktop
+                types: deb
+                uris: https://downloads.claude.ai/claude-desktop/apt/stable
+                suites: stable
+                components: main
+                signed_by: "{{ claude_desktop_keyring }}"
+                architectures: amd64
+                state: present
+
+            - name: Instalar Claude Desktop
+              ansible.builtin.apt:
+                name: claude-desktop
+                state: present
+                update_cache: true
+
+        - name: Instalar Antigravity
+          tags: [antigravity]
+          block:
+            - name: Baixar chave do repositório do Antigravity
+              ansible.builtin.get_url:
+                url: https://us-central1-apt.pkg.dev/doc/repo-signing-key.gpg
+                dest: "{{ keyrings_dir }}/antigravity.asc"
+                mode: "0644"
+
+            - name: Adicionar repositório do Antigravity
+              ansible.builtin.deb822_repository:
+                name: antigravity
+                types: deb
+                uris: https://us-central1-apt.pkg.dev/projects/antigravity-auto-updater-dev/
+                suites: antigravity-debian
+                components: main
+                signed_by: "{{ keyrings_dir }}/antigravity.asc"
+                architectures: amd64
+                state: present
+
+            - name: Instalar Antigravity
+              ansible.builtin.apt:
+                name: antigravity
+                state: present
+                update_cache: true
+
+        - name: Instalar Rclone Browser
+          ansible.builtin.get_url:
+            url: https://github.com/kapitainsky/RcloneBrowser/releases/download/1.8.0/rclone-browser-1.8.0-a0b66c6-linux-x86_64.AppImage
+            dest: /usr/local/bin/rclone-browser
+            mode: "0755"
+
+        - name: Remover Postman (substituído pelo Bruno)
+          community.general.snap:
+            name: postman
+            state: absent
+
+        # Um snap por vez (com novas tentativas) e confinamento estrito: nenhum dos três é classic.
+        - name: Instalar snaps de desktop
+          community.general.snap:
+            name: "{{ item }}"
+          loop:
+            - bruno
+            - notion-desktop
+            - storage-explorer
+          register: desktop_snap
+          retries: 3
+          delay: 10
+          until: desktop_snap is succeeded
+
+        - name: Instalar fontes Meslo Nerd Fonts
+          block:
+            - name: Garantir que o diretório de fontes existe
+              ansible.builtin.file:
+                path: /usr/local/share/fonts
+                state: directory
+                mode: "0755"
+
+            - name: Baixar fontes Meslo Nerd Fonts
+              ansible.builtin.get_url:
+                url: "https://github.com/romkatv/powerlevel10k-media/raw/master/{{ item | urlencode }}"
+                dest: "/usr/local/share/fonts/{{ item }}"
+                mode: "0644"
+              loop:
+                - MesloLGS NF Regular.ttf
+                - MesloLGS NF Bold.ttf
+                - MesloLGS NF Italic.ttf
+                - MesloLGS NF Bold Italic.ttf
+              notify: Atualizar cache de fontes
+
+    - name: Instalar Claude Code
+      become: true
+      become_user: "{{ target_user }}"
+      ansible.builtin.shell: curl -fsSL https://claude.ai/install.sh | bash
+      args:
+        executable: /bin/bash
+        creates: "{{ target_home }}/.local/bin/claude"
+      environment:
+        HOME: "{{ target_home }}"
+      tags:
+        - claude-code
+
+    - name: Instalar Oh My Zsh
+      ansible.builtin.shell: |
+        CHSH=no RUNZSH=no sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" '' --unattended
+      args:
+        creates: "{{ target_home }}/.oh-my-zsh"
+
+    - name: Clonar tema Powerlevel10k
+      ansible.builtin.git:
+        repo: https://github.com/romkatv/powerlevel10k.git
+        dest: "{{ target_home }}/.oh-my-zsh/custom/themes/powerlevel10k"
+        version: master
+        update: false
+
+    - name: Clonar plugins do zsh
+      ansible.builtin.git:
+        repo: "{{ item.repo }}"
+        dest: "{{ item.dest }}"
+        version: master
+        update: false
+      loop:
+        - repo: https://github.com/zsh-users/zsh-syntax-highlighting.git
+          dest: "{{ target_home }}/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting"
+        - repo: https://github.com/zsh-users/zsh-autosuggestions.git
+          dest: "{{ target_home }}/.oh-my-zsh/custom/plugins/zsh-autosuggestions"
+        - repo: https://github.com/zsh-users/zsh-completions.git
+          dest: "{{ target_home }}/.oh-my-zsh/custom/plugins/zsh-completions"
+
+    # O .zshrc e o devops.zsh são gerenciados pelo Ansible e regravados a cada
+    # execução (o .zshrc anterior fica em backup ao lado). Personalizações vão no
+    # ~/.zshrc.local, que o playbook nunca toca.
+    - name: Implantar .zshrc
+      tags: [shell]
+      ansible.builtin.copy:
+        dest: "{{ target_home }}/.zshrc"
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+        mode: "0644"
+        backup: true
+        content: |
+          # Gerenciado pelo Ansible (ubuntu-desktop-setup.yml): alterações aqui são sobrescritas.
+          # Customizações pessoais: ~/.zshrc.local | Aliases DevOps: ~/.oh-my-zsh/custom/devops.zsh
+
+          # Instant prompt do Powerlevel10k: precisa ficar no topo.
+          if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+            source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+          fi
+
+          export ZSH="$HOME/.oh-my-zsh"
+          ZSH_THEME="powerlevel10k/powerlevel10k"
+          # O oh-my-zsh foi clonado pelo Ansible: só avisa quando houver atualização
+          zstyle ':omz:update' mode reminder
+
+          # zsh-completions entra no fpath antes do compinit (feito pelo oh-my-zsh.sh)
+          fpath+=("$ZSH/custom/plugins/zsh-completions/src")
+
+          HISTSIZE=100000
+          SAVEHIST=100000
+          # Sem duplicados, comandos com espaço na frente ficam fora, histórico
+          # compartilhado entre terminais e !! / !$ mostram o comando antes de rodar
+          setopt HIST_IGNORE_ALL_DUPS HIST_IGNORE_SPACE HIST_REDUCE_BLANKS HIST_VERIFY SHARE_HISTORY
+
+          # Sugestões do zsh-autosuggestions: histórico primeiro, depois o completion
+          ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+
+          # zsh-syntax-highlighting precisa ser o último
+          plugins=(
+            git gh docker docker-compose kubectl helm terraform
+            aws azure gcloud fzf zoxide direnv sudo extract colored-man-pages
+            command-not-found zsh-autosuggestions zsh-syntax-highlighting
+          )
+
+          source "$ZSH/oh-my-zsh.sh"
+
+          export EDITOR=vim
+          export PATH="$HOME/.local/bin:$PATH"
+
+          # Lab k3s: o contexto "k3s" fica disponível junto com os outros clusters
+          [[ -f ~/.kube/k3s.yaml ]] && export KUBECONFIG="$HOME/.kube/config:$HOME/.kube/k3s.yaml"
+
+          [[ -f ~/.p10k.zsh ]] && source ~/.p10k.zsh
+          [[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
+
+    - name: Implantar aliases e funções DevOps
+      tags: [shell]
+      ansible.builtin.copy:
+        dest: "{{ target_home }}/.oh-my-zsh/custom/devops.zsh"
+        owner: "{{ target_user }}"
+        group: "{{ target_user }}"
+        mode: "0644"
+        content: |
+          # Aliases e funções DevOps/SRE. Gerenciado pelo Ansible.
+          # O oh-my-zsh carrega este arquivo depois dos plugins, então ele tem precedência.
+          # Os aliases dos plugins não são repetidos aqui: git (g, gst, ga, gp, gl, gco,
+          # gb, gcb...), docker (dps, dpsa...) e kubectl (k, kgp, kgs, kaf, kdel, klf...).
+          # Contexto e namespace do Kubernetes: kubectx e kubens direto, sem alias.
+
+          # --- Navegação e sistema ----------------------------------------------------
+          alias ..='cd ..'
+          alias ...='cd ../..'
+          alias ls='ls -lh --color=auto'
+          alias la='ls -lah --color=auto'
+          alias l='eza --group-directories-first'
+          alias ll='eza -lh --git --group-directories-first'
+          alias lt='eza --tree --level=2 --group-directories-first'
+          alias c='clear'
+          alias cls='clear'
+          alias mkdir='mkdir -pv'
+          alias cp='cp -iv'
+          alias mv='mv -iv'
+          alias df='df -h'
+          alias dus='du -sh * | sort -h'
+          alias myip='curl -s ifconfig.me && echo'
+          alias ports='ss -tulpen'
+          alias ping='ping -c 5'
+          alias h='history'
+          alias j='jobs -l'
+          alias here='xdg-open .'   # abre a pasta atual no gerenciador de arquivos
+
+          # --- APT e Snap -------------------------------------------------------------
+          alias apt-update='sudo apt update'
+          alias apt-upgrade='sudo apt update && sudo apt full-upgrade -y'
+          alias apt-remove='sudo apt autoremove -y'
+          alias apt-search='apt search'
+          alias apt-install='sudo apt install -y'
+          alias snap-install='sudo snap install'
+          alias snap-remove='sudo snap remove'
+          alias snap-refresh='sudo snap refresh'
+
+          # --- Git --------------------------------------------------------------------
+          alias gc='git commit -m'   # substitui o gc do plugin (git commit -v)
+
+          # --- Docker -----------------------------------------------------------------
+          alias up='docker compose up -d'
+          alias down='docker compose down'
+          alias dpa='docker ps -a'
+          alias di='docker images'
+          alias drm='docker rm'
+          alias drmi='docker rmi'
+          alias dlogs='docker logs -f'
+          alias dexec='docker exec -it'
+          alias dbuild='docker build -t'
+          alias dstats='docker stats --no-stream'
+          alias dclean='docker system prune -f'
+
+          dbash() { docker exec -it "$1" /bin/bash; }
+          dsh()   { docker exec -it "$1" /bin/sh; }
+
+          # --- Kubernetes -------------------------------------------------------------
+          alias kga='kubectl get all'
+          alias kget='kubectl get'
+
+          kexec() { kubectl exec -it "$@"; }
+          kdb()   { kubectl exec -it "$1" -- /bin/bash; }
+          ksh()   { kubectl exec -it "$1" -- /bin/sh; }
+
+          # Eventos do namespace, mais recentes por último
+          kev() { kubectl get events --sort-by=.lastTimestamp "$@"; }
+
+          # Pods que não estão Running nem Succeeded, em todos os namespaces
+          kbad() { kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded; }
+
+          # Decodifica todas as chaves de um Secret: ksecret <nome> [-n ns]
+          ksecret() { kubectl get secret "$1" "${@:2}" -o json | jq '.data | map_values(@base64d)'; }
+
+          # Pod efêmero com ferramentas de rede (dig, curl, tcpdump...) no namespace atual
+          knetshoot() { kubectl run "netshoot-$RANDOM" --rm -it --restart=Never --image=nicolaka/netshoot -- "${@:-zsh}"; }
+
+          # --- Lab k3s ----------------------------------------------------------------
+          # O k3s não sobe no boot: ligue quando for usar e desligue para liberar a RAM.
+          # O k3s-up também grava ~/.kube/k3s.yaml com o contexto "k3s" (o k3s chama
+          # cluster, usuário e contexto de "default").
+          k3s-up() {
+            sudo systemctl start k3s || return
+            local i
+            for i in {1..30}; do [[ -r /etc/rancher/k3s/k3s.yaml ]] && break; sleep 1; done
+            mkdir -p ~/.kube
+            sed 's/: default$/: k3s/' /etc/rancher/k3s/k3s.yaml > ~/.kube/k3s.yaml && chmod 600 ~/.kube/k3s.yaml
+            export KUBECONFIG="$HOME/.kube/config:$HOME/.kube/k3s.yaml"
+            kubectl config use-context k3s >/dev/null && kubectl get nodes
+          }
+          alias k3s-down='sudo systemctl stop k3s; sudo /usr/local/bin/k3s-killall.sh >/dev/null'
+          alias k3s-status='systemctl is-active k3s; kubectl --context k3s get nodes 2>/dev/null'
+
+          # --- Terraform --------------------------------------------------------------
+          alias tf='terraform'
+
+          # --- Clouds: troca de conta com fzf -------------------------------------------
+          azlogin() { az login --use-device-code "$@"; }
+
+          awsp() {
+            local p
+            p=$(aws configure list-profiles | fzf --prompt='AWS profile> ') || return
+            export AWS_PROFILE=$p
+            echo "AWS_PROFILE=$p"
+          }
+
+          azsub() {
+            local s
+            s=$(az account list --query '[].[name,id]' -o tsv | fzf --prompt='Azure subscription> ' | cut -f2) || return
+            az account set --subscription "$s" && az account show --query name -o tsv
+          }
+
+          gcpp() {
+            local p
+            p=$(gcloud projects list --format='value(projectId)' | fzf --prompt='GCP project> ') || return
+            gcloud config set project "$p"
+          }
+
+          # --- Python -----------------------------------------------------------------
+          alias va='source .venv/bin/activate'
+          alias mkvenv='python3 -m venv .venv && source .venv/bin/activate'
+
+          # Ativa o venv do Ansible de qualquer pasta (~/.venvs/ansible ou o antigo ~/pyenv)
+          ansible-env() {
+            local v
+            for v in ~/.venvs/ansible ~/pyenv; do
+              [[ -r $v/bin/activate ]] && { source $v/bin/activate; return; }
+            done
+            echo "venv do Ansible não encontrado (~/.venvs/ansible ou ~/pyenv)" >&2
+            return 1
+          }
+
+    - name: Configurar delta como pager do git
+      become: true
+      become_user: "{{ target_user }}"
+      community.general.git_config:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        scope: global
+      loop:
+        - {key: core.pager, value: delta}
+        - {key: interactive.diffFilter, value: delta --color-only}
+        - {key: delta.navigate, value: "true"}
+        - {key: delta.line-numbers, value: "true"}
+      environment:
+        HOME: "{{ target_home }}"
+
+    - name: Tarefas de pós-configuração do sistema
+      become: true
+      block:
+        - name: Definir zsh como shell padrão
+          ansible.builtin.user:
+            name: "{{ target_user }}"
+            shell: /usr/bin/zsh
+
+        - name: Remover Remmina e plugins associados
+          ansible.builtin.apt:
+            name:
+              - remmina
+              - remmina-common
+              - remmina-plugin-rdp
+              - remmina-plugin-secret
+              - remmina-plugin-vnc
+            state: absent
+
+        - name: Configurar sudo sem senha para o grupo sudo
+          ansible.builtin.lineinfile:
+            path: /etc/sudoers
+            regexp: "^%sudo"
+            line: "%sudo ALL=(ALL:ALL) NOPASSWD:ALL"
+            validate: "visudo -cf %s"
+            state: present
+          when: configure_passwordless_sudo | bool
+
+        - name: Atualizar banco de dados do locate
+          ansible.builtin.command: updatedb
+          changed_when: false
+          failed_when: false
+
+        - name: Limpar pacotes desnecessários
+          ansible.builtin.apt:
+            autoclean: true
+            autoremove: true
+
+    - name: Configurar pastas de aplicativos no GNOME (filhos)
+      become: true
+      become_user: "{{ target_user }}"
+      ansible.builtin.shell:
+        cmd: |
+          gsettings set org.gnome.desktop.app-folders folder-children "{{ folder_children }}"
+      vars:
+        folder_children: "{{ '[''' ~ (gnome_app_folders | map(attribute='id') | join(''', ''')) ~ ''']' }}"
+      args:
+        executable: /bin/bash
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ target_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ target_uid }}/bus"
+      changed_when: false
+      failed_when: false
+      when: configure_gnome_app_folders | bool
+
+    - name: Configurar pastas de aplicativos no GNOME
+      become: true
+      become_user: "{{ target_user }}"
+      ansible.builtin.shell:
+        cmd: |
+          apps_string=""
+          while IFS= read -r pattern; do
+            [ -z "$pattern" ] && continue
+            if [ -f "$pattern" ]; then
+              app_name="'$(basename "$pattern")'"
+              if [ -n "$apps_string" ]; then
+                apps_string="$apps_string,$app_name"
+              else
+                apps_string="$app_name"
+              fi
+            fi
+          done <<'EOF'
+          {{ item.patterns | join('\n') }}
+          EOF
+
+          gsettings set org.gnome.desktop.app-folders.folder:/org/gnome/desktop/app-folders/folders/{{ item.id }}/ name "{{ item.name }}"
+
+          if [ -n "$apps_string" ]; then
+            gsettings set org.gnome.desktop.app-folders.folder:/org/gnome/desktop/app-folders/folders/{{ item.id }}/ apps "[$apps_string]"
+          fi
+      args:
+        executable: /bin/bash
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ target_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ target_uid }}/bus"
+      loop: "{{ gnome_app_folders }}"
+      changed_when: false
+      failed_when: false
+      when: configure_gnome_app_folders | bool
+
+    - name: Mensagem final
+      ansible.builtin.debug:
+        msg:
+          - "Obrigado por utilizar este script de configuração!"
+          - "Script desenvolvido por Aleon Chagas"
+
+  handlers:
+    - name: Atualizar cache de fontes
+      become: true
+      ansible.builtin.command: fc-cache -fv
+      changed_when: true

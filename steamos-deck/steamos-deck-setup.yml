@@ -1,0 +1,751 @@
+- name: Configuração DevOps/SRE no SteamOS (Steam Deck, Modo Desktop)
+  hosts: localhost
+  connection: local
+  become: false
+  gather_facts: true
+
+  # O SteamOS tem o sistema (/usr) somente leitura, e o que é instalado com
+  # pacman some na próxima atualização. Por isso este playbook nunca instala
+  # pacotes no sistema: tudo vai para /home, que sobrevive às atualizações.
+  #   - ferramentas de terminal: Homebrew em /home/linuxbrew
+  #   - aplicativos de desktop: Flatpak no usuário (~/.local/share/flatpak)
+  #   - o que só existe em .deb/.rpm: distrobox (contêiner com outra distro)
+  #   - contêineres: Podman, que já vem no SteamOS, no lugar do Docker Engine
+
+  vars:
+    ansible_become_flags: "-H -S"
+
+    # O playbook roda como o usuário comum (nunca com sudo): o Homebrew recusa root.
+    target_user: "{{ ansible_facts['user_id'] }}"
+    target_home: "{{ ansible_facts['user_dir'] }}"
+    target_uid: "{{ ansible_facts['user_uid'] }}"
+    target_gid: "{{ ansible_facts['user_gid'] }}"
+
+    brew_prefix: /home/linuxbrew/.linuxbrew
+    flatpak_exports: "{{ target_home }}/.local/share/flatpak/exports/share/applications"
+
+    configure_passwordless_sudo: false
+    # Submenus DevOps, Remote Access e Media no lançador do KDE Plasma.
+    configure_kde_menu: true
+
+    # O SteamOS se atualiza pelo próprio Steam; com true o playbook também
+    # roda "flatpak update" e "brew upgrade".
+    run_system_update: false
+
+    # Liga o socket do Podman no usuário e aponta o DOCKER_HOST para ele:
+    # o docker CLI, o docker compose e o k3d passam a falar com o Podman.
+    configure_podman_socket: true
+
+    # O zsh vem do Homebrew; o ~/.bashrc passa a abrir o zsh nos terminais
+    # interativos (sem chsh: o shell de login continua o bash do sistema).
+    use_zsh: true
+
+    # VS Code em Flatpak (sandbox: não enxerga brew, kubectl etc. do host
+    # sem ajustes; veja o README).
+    install_vscode_flatpak: true
+
+    # Claude Desktop (beta Linux) só existe para Debian/Ubuntu: roda num
+    # distrobox Ubuntu e o atalho é exportado para o menu do host.
+    install_claude_desktop: true
+    claude_desktop_box: claude-desktop
+    claude_desktop_image: docker.io/library/ubuntu:24.04
+
+    # Antigravity (IDE do Google) só tem pacote RPM/DEB: vai num distrobox
+    # Fedora com o repositório oficial. Desligado por padrão (experimental).
+    install_antigravity: false
+    antigravity_box: antigravity
+    antigravity_image: quay.io/fedora/fedora:latest
+
+    brew_taps:
+      - hashicorp/tap
+
+    brew_packages:
+      - argocd
+      - bat
+      - btop
+      - direnv
+      # docker CLI e compose falam com o Podman pelo DOCKER_HOST
+      - docker
+      - docker-compose
+      - eza
+      - fastfetch
+      - fd
+      - fzf
+      - gh
+      - git-delta
+      - hashicorp/tap/terraform
+      - helm
+      - iftop
+      - jq
+      - k3d
+      - k9s
+      - kubectx
+      - kubernetes-cli
+      - mtr
+      - ncdu
+      - nmap
+      - ripgrep
+      - shellcheck
+      - speedtest-cli
+      - tmux
+      - tree
+      - vim
+      - wget
+      - whois
+      - yamllint
+      - yq
+      - zoxide
+      - zsh
+
+    flatpak_base_apps:
+      - com.google.Chrome
+      - com.sublimetext.three
+      - com.usebruno.Bruno
+      - org.flameshot.Flameshot
+      - org.kde.krdc
+
+    flatpak_apps: >-
+      {{
+        flatpak_base_apps
+        + (['com.visualstudio.code'] if install_vscode_flatpak | bool else [])
+      }}
+
+    kde_menu_folders:
+      - id: devops
+        name: DevOps
+        icon: applications-development
+        patterns:
+          - /usr/share/applications/org.kde.konsole.desktop
+          - "{{ flatpak_exports }}/com.visualstudio.code.desktop"
+          - "{{ flatpak_exports }}/com.sublimetext.three.desktop"
+          - "{{ flatpak_exports }}/com.google.Chrome.desktop"
+          - "{{ flatpak_exports }}/com.usebruno.Bruno.desktop"
+      - id: remote
+        name: Remote Access
+        icon: preferences-desktop-remote-desktop
+        patterns:
+          - "{{ flatpak_exports }}/org.kde.krdc.desktop"
+      - id: media
+        name: Media
+        icon: applications-multimedia
+        patterns:
+          - "{{ flatpak_exports }}/org.flameshot.Flameshot.desktop"
+
+  pre_tasks:
+    - name: Ler /etc/os-release
+      ansible.builtin.slurp:
+        src: /etc/os-release
+      register: os_release_raw
+
+    - name: Exibir detalhes do sistema detectado
+      ansible.builtin.debug:
+        msg:
+          - "Distribuição: {{ ansible_facts['distribution'] | default('N/A') }} {{ ansible_facts['distribution_version'] | default('') }}"
+          - "Arquitetura: {{ ansible_facts['architecture'] }}"
+          - "Usuário: {{ target_user }} ({{ target_home }})"
+
+    - name: Validar SteamOS amd64 executado como usuário comum
+      ansible.builtin.assert:
+        that:
+          - os_release_raw.content | b64decode is search('(?m)^ID="?steamos"?\s*$')
+          - ansible_facts['architecture'] == 'x86_64'
+          - target_user != 'root'
+        fail_msg: >-
+          Este playbook é apenas para SteamOS (amd64) e deve ser executado
+          como usuário comum, sem sudo. Detectado:
+          {{ ansible_facts['distribution'] | default('') }}
+          {{ ansible_facts['architecture'] }}, usuário {{ target_user }}.
+
+    - name: Verificar Podman e distrobox do sistema
+      ansible.builtin.stat:
+        path: "/usr/bin/{{ item }}"
+      loop:
+        - podman
+        - distrobox
+      register: host_tools
+
+    - name: Registrar o que o sistema oferece
+      ansible.builtin.set_fact:
+        has_podman: "{{ host_tools.results[0].stat.exists }}"
+        has_distrobox: "{{ host_tools.results[1].stat.exists }}"
+
+    - name: Avisar se faltar Podman ou distrobox
+      ansible.builtin.debug:
+        msg: >-
+          AVISO: podman={{ has_podman }}, distrobox={{ has_distrobox }}.
+          As versões recentes do SteamOS trazem os dois. Sem eles, o playbook
+          pula os contêineres (Claude Desktop, Antigravity, socket do Podman).
+      when: not (has_podman | bool and has_distrobox | bool)
+
+    - name: Garantir diretórios locais do usuário
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ target_home }}/.local/bin"
+        - "{{ target_home }}/.local/share/fonts"
+        - "{{ target_home }}/.local/share/applications"
+
+  tasks:
+    # -------------------------------------------------------------------------
+    # Homebrew: o SteamOS não traz. Instalação pelo método "git clone" da
+    # documentação do Homebrew, em /home/linuxbrew (sobrevive às atualizações).
+    # Só a criação da pasta precisa de root.
+    # -------------------------------------------------------------------------
+    - name: Verificar se o Homebrew está instalado
+      tags: [brew]
+      ansible.builtin.stat:
+        path: "{{ brew_prefix }}/bin/brew"
+      register: brew_bin
+
+    - name: Instalar o Homebrew em /home/linuxbrew
+      when: not brew_bin.stat.exists
+      tags: [brew]
+      block:
+        - name: Criar a pasta do Homebrew (dono = seu usuário)
+          become: true
+          ansible.builtin.file:
+            path: "{{ brew_prefix }}"
+            state: directory
+            owner: "{{ target_uid }}"
+            group: "{{ target_gid }}"
+            mode: "0755"
+
+        # Sem versão fixa (latest[git]): o próprio "brew update" abaixo leva
+        # o Homebrew para a versão estável mais recente.
+        - name: Clonar o Homebrew  # noqa: latest[git]
+          ansible.builtin.git:
+            repo: https://github.com/Homebrew/brew.git
+            dest: "{{ brew_prefix }}/Homebrew"
+            update: false
+
+        - name: Criar a pasta bin do Homebrew
+          ansible.builtin.file:
+            path: "{{ brew_prefix }}/bin"
+            state: directory
+            mode: "0755"
+
+        - name: Criar o atalho bin/brew
+          ansible.builtin.file:
+            src: ../Homebrew/bin/brew
+            dest: "{{ brew_prefix }}/bin/brew"
+            state: link
+
+        - name: Primeira atualização do Homebrew
+          ansible.builtin.command: "{{ brew_prefix }}/bin/brew update --force --quiet"
+          changed_when: true
+
+    - name: Instalar ferramentas de terminal via Homebrew
+      tags: [brew]
+      block:
+        - name: Adicionar taps do Homebrew
+          community.general.homebrew_tap:
+            name: "{{ brew_taps }}"
+            state: present
+            path: "{{ brew_prefix }}/bin"
+
+        # Versões recentes do Homebrew recusam fórmulas de taps de terceiros
+        # até que o tap seja marcado como confiável ("brew trust").
+        - name: Marcar taps do Homebrew como confiáveis
+          ansible.builtin.command:
+            argv:
+              - "{{ brew_prefix }}/bin/brew"
+              - trust
+              - "{{ item }}"
+          loop: "{{ brew_taps }}"
+          changed_when: false
+
+        - name: Instalar pacotes do Homebrew
+          community.general.homebrew:
+            name: "{{ brew_packages }}"
+            state: present
+            path: "{{ brew_prefix }}/bin"
+
+        - name: Atualizar pacotes do Homebrew
+          community.general.homebrew:
+            update_homebrew: true
+            upgrade_all: true
+            path: "{{ brew_prefix }}/bin"
+          when: run_system_update | bool
+
+    # -------------------------------------------------------------------------
+    # Podman no lugar do Docker Engine
+    # -------------------------------------------------------------------------
+    - name: Verificar o socket de usuário do Podman
+      tags: [podman]
+      ansible.builtin.stat:
+        path: /usr/lib/systemd/user/podman.socket
+      register: podman_socket_unit
+
+    - name: Ligar o socket do Podman (API compatível com Docker)
+      tags: [podman]
+      ansible.builtin.systemd_service:
+        name: podman.socket
+        scope: user
+        enabled: true
+        state: started
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ target_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ target_uid }}/bus"
+      when:
+        - configure_podman_socket | bool
+        - has_podman | bool
+        - podman_socket_unit.stat.exists
+
+    # -------------------------------------------------------------------------
+    # Flatpak: aplicações de desktop, no usuário (sem root)
+    # -------------------------------------------------------------------------
+    - name: Instalar aplicações de desktop via Flatpak
+      tags: [flatpak]
+      block:
+        - name: Garantir o repositório Flathub no usuário
+          community.general.flatpak_remote:
+            name: flathub
+            state: present
+            flatpakrepo_url: https://dl.flathub.org/repo/flathub.flatpakrepo
+            method: user
+
+        - name: Instalar Flatpaks
+          community.general.flatpak:
+            name: "{{ flatpak_apps }}"
+            state: present
+            remote: flathub
+            method: user
+
+        - name: Atualizar Flatpaks
+          ansible.builtin.command: flatpak update --user -y --noninteractive
+          register: flatpak_update
+          changed_when: "'Nothing to do' not in flatpak_update.stdout"
+          when: run_system_update | bool
+
+    # -------------------------------------------------------------------------
+    # Fontes (em ~/.local/share/fonts; os Flatpaks também as enxergam)
+    # -------------------------------------------------------------------------
+    - name: Baixar fontes Meslo Nerd Fonts
+      ansible.builtin.get_url:
+        url: "https://github.com/romkatv/powerlevel10k-media/raw/master/{{ item | urlencode }}"
+        dest: "{{ target_home }}/.local/share/fonts/{{ item }}"
+        mode: "0644"
+      loop:
+        - MesloLGS NF Regular.ttf
+        - MesloLGS NF Bold.ttf
+        - MesloLGS NF Italic.ttf
+        - MesloLGS NF Bold Italic.ttf
+      notify: Atualizar cache de fontes
+
+    # -------------------------------------------------------------------------
+    # Claude Code, Claude Desktop e Antigravity
+    # -------------------------------------------------------------------------
+    - name: Instalar Claude Code
+      ansible.builtin.shell: curl -fsSL https://claude.ai/install.sh | bash
+      args:
+        executable: /bin/bash
+        creates: "{{ target_home }}/.local/bin/claude"
+      tags: [claude-code]
+
+    - name: Listar contêineres do distrobox
+      tags: [claude-desktop, antigravity]
+      ansible.builtin.command: distrobox list --no-color
+      register: distrobox_list
+      changed_when: false
+      when: has_distrobox | bool
+
+    - name: Instalar Claude Desktop em distrobox Ubuntu
+      when:
+        - install_claude_desktop | bool
+        - has_distrobox | bool
+      tags: [claude-desktop]
+      block:
+        - name: Criar distrobox do Claude Desktop
+          ansible.builtin.command:
+            argv:
+              - distrobox
+              - create
+              - --yes
+              - --name
+              - "{{ claude_desktop_box }}"
+              - --image
+              - "{{ claude_desktop_image }}"
+          when: claude_desktop_box not in distrobox_list.stdout
+          # Só roda quando o contêiner ainda não existe, então sempre cria algo
+          changed_when: true
+
+        # Repositório apt oficial da Anthropic; a chave é conferida pela
+        # impressão digital publicada na documentação antes de ser usada.
+        - name: Instalar o pacote claude-desktop no distrobox
+          ansible.builtin.command:
+            argv:
+              - distrobox
+              - enter
+              - "{{ claude_desktop_box }}"
+              - --
+              - bash
+              - -c
+              - |
+                set -euo pipefail
+                if dpkg -s claude-desktop >/dev/null 2>&1; then echo ALREADY_INSTALLED; exit 0; fi
+                export DEBIAN_FRONTEND=noninteractive
+                sudo -E apt-get update
+                sudo -E apt-get install -y --no-install-recommends curl gnupg ca-certificates
+                key=/usr/share/keyrings/claude-desktop-archive-keyring.asc
+                sudo curl -fsSLo "$key" https://downloads.claude.ai/claude-desktop/key.asc
+                fprs=$(gpg --show-keys --with-colons "$key")
+                grep -q '^fpr:::::::::31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE:' <<<"$fprs" \
+                  || { echo "Chave do repositório Claude Desktop com impressão digital inesperada" >&2; exit 1; }
+                echo "deb [arch=amd64 signed-by=$key] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
+                  | sudo tee /etc/apt/sources.list.d/claude-desktop.list >/dev/null
+                sudo -E apt-get update
+                sudo -E apt-get install -y --no-install-recommends claude-desktop
+          register: claude_desktop_install
+          changed_when: "'ALREADY_INSTALLED' not in claude_desktop_install.stdout"
+
+        - name: Exportar o Claude Desktop para o menu do host
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              if ls "{{ target_home }}"/.local/share/applications/{{ claude_desktop_box }}-*.desktop >/dev/null 2>&1; then
+                echo ALREADY_EXPORTED
+              else
+                distrobox enter "{{ claude_desktop_box }}" -- distrobox-export --app claude-desktop
+              fi
+            executable: /bin/bash
+          register: claude_desktop_export
+          changed_when: "'ALREADY_EXPORTED' not in claude_desktop_export.stdout"
+
+    - name: Instalar Antigravity em distrobox Fedora
+      when:
+        - install_antigravity | bool
+        - has_distrobox | bool
+      tags: [antigravity]
+      block:
+        - name: Criar distrobox do Antigravity
+          ansible.builtin.command:
+            argv:
+              - distrobox
+              - create
+              - --yes
+              - --name
+              - "{{ antigravity_box }}"
+              - --image
+              - "{{ antigravity_image }}"
+          when: antigravity_box not in distrobox_list.stdout
+          changed_when: true
+
+        # Repositório RPM oficial do Antigravity
+        - name: Instalar o pacote antigravity no distrobox
+          ansible.builtin.command:
+            argv:
+              - distrobox
+              - enter
+              - "{{ antigravity_box }}"
+              - --
+              - bash
+              - -c
+              - |
+                set -euo pipefail
+                if rpm -q antigravity >/dev/null 2>&1; then echo ALREADY_INSTALLED; exit 0; fi
+                printf '%s\n' '[antigravity]' 'name=Antigravity' \
+                  'baseurl=https://us-central1-yum.pkg.dev/projects/antigravity-auto-updater-dev/antigravity-rpm' \
+                  'enabled=1' 'gpgcheck=1' 'repo_gpgcheck=0' \
+                  'gpgkey=https://us-central1-yum.pkg.dev/doc/repo-signing-key.gpg' \
+                  | sudo tee /etc/yum.repos.d/antigravity.repo >/dev/null
+                sudo dnf install -y antigravity
+          register: antigravity_install
+          changed_when: "'ALREADY_INSTALLED' not in antigravity_install.stdout"
+
+        - name: Exportar o Antigravity para o menu do host
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              if ls "{{ target_home }}"/.local/share/applications/{{ antigravity_box }}-*.desktop >/dev/null 2>&1; then
+                echo ALREADY_EXPORTED
+              else
+                distrobox enter "{{ antigravity_box }}" -- distrobox-export --app antigravity
+              fi
+            executable: /bin/bash
+          register: antigravity_export
+          changed_when: "'ALREADY_EXPORTED' not in antigravity_export.stdout"
+
+    # -------------------------------------------------------------------------
+    # Ambiente Zsh (o zsh vem do Homebrew)
+    # -------------------------------------------------------------------------
+    - name: Configurar ambiente Zsh
+      when: use_zsh | bool
+      tags: [shell]
+      block:
+        - name: Instalar Oh My Zsh
+          ansible.builtin.shell: |
+            CHSH=no RUNZSH=no sh -c "$(curl -fsSL https://raw.githubusercontent.com/ohmyzsh/ohmyzsh/master/tools/install.sh)" '' --unattended
+          args:
+            creates: "{{ target_home }}/.oh-my-zsh"
+
+        - name: Clonar tema Powerlevel10k
+          ansible.builtin.git:
+            repo: https://github.com/romkatv/powerlevel10k.git
+            dest: "{{ target_home }}/.oh-my-zsh/custom/themes/powerlevel10k"
+            version: master
+            update: false
+
+        - name: Clonar plugins do zsh
+          ansible.builtin.git:
+            repo: "{{ item.repo }}"
+            dest: "{{ item.dest }}"
+            version: master
+            update: false
+          loop:
+            - repo: https://github.com/zsh-users/zsh-syntax-highlighting.git
+              dest: "{{ target_home }}/.oh-my-zsh/custom/plugins/zsh-syntax-highlighting"
+            - repo: https://github.com/zsh-users/zsh-autosuggestions.git
+              dest: "{{ target_home }}/.oh-my-zsh/custom/plugins/zsh-autosuggestions"
+            - repo: https://github.com/zsh-users/zsh-completions.git
+              dest: "{{ target_home }}/.oh-my-zsh/custom/plugins/zsh-completions"
+
+        # O .zshrc e o devops.zsh são gerenciados pelo Ansible e regravados a cada
+        # execução (o .zshrc anterior fica em backup ao lado). Personalizações vão no
+        # ~/.zshrc.local, que o playbook nunca toca.
+        - name: Implantar .zshrc
+          ansible.builtin.copy:
+            dest: "{{ target_home }}/.zshrc"
+            mode: "0644"
+            backup: true
+            content: |
+              # Gerenciado pelo Ansible (steamos-deck-setup.yml): alterações aqui são sobrescritas.
+              # Customizações pessoais: ~/.zshrc.local | Aliases DevOps: ~/.oh-my-zsh/custom/devops.zsh
+
+              # Instant prompt do Powerlevel10k: precisa ficar no topo.
+              if [[ -r "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh" ]]; then
+                source "${XDG_CACHE_HOME:-$HOME/.cache}/p10k-instant-prompt-${(%):-%n}.zsh"
+              fi
+
+              # Homebrew primeiro, para o Oh My Zsh encontrar fzf, kubectl, terraform etc.
+              [[ -x {{ brew_prefix }}/bin/brew ]] && eval "$({{ brew_prefix }}/bin/brew shellenv zsh)"
+
+              # docker CLI, docker compose e k3d falam com o Podman pelo socket do usuário
+              [[ -S "$XDG_RUNTIME_DIR/podman/podman.sock" ]] && export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
+
+              export ZSH="$HOME/.oh-my-zsh"
+              ZSH_THEME="powerlevel10k/powerlevel10k"
+              # O oh-my-zsh foi clonado pelo Ansible: só avisa quando houver atualização
+              zstyle ':omz:update' mode reminder
+
+              # zsh-completions entra no fpath antes do compinit (feito pelo oh-my-zsh.sh)
+              fpath+=("$ZSH/custom/plugins/zsh-completions/src")
+
+              HISTSIZE=100000
+              SAVEHIST=100000
+              setopt HIST_IGNORE_ALL_DUPS HIST_IGNORE_SPACE HIST_REDUCE_BLANKS HIST_VERIFY SHARE_HISTORY
+
+              ZSH_AUTOSUGGEST_STRATEGY=(history completion)
+
+              # zsh-syntax-highlighting precisa ser o último
+              plugins=(
+                git gh docker docker-compose kubectl helm terraform
+                fzf zoxide direnv sudo extract colored-man-pages
+                zsh-autosuggestions zsh-syntax-highlighting
+              )
+
+              source "$ZSH/oh-my-zsh.sh"
+
+              export EDITOR=vim
+              export PATH="$HOME/.local/bin:$PATH"
+
+              [[ -f ~/.p10k.zsh ]] && source ~/.p10k.zsh
+              [[ -f ~/.zshrc.local ]] && source ~/.zshrc.local
+
+        - name: Implantar aliases e funções DevOps
+          ansible.builtin.copy:
+            dest: "{{ target_home }}/.oh-my-zsh/custom/devops.zsh"
+            mode: "0644"
+            content: |
+              # Aliases e funções DevOps/SRE. Gerenciado pelo Ansible.
+              # Os aliases dos plugins não são repetidos aqui: git (g, gst, ga, gp, gl, gco,
+              # gb, gcb...), docker (dps, dpsa...) e kubectl (k, kgp, kgs, kaf, kdel, klf...).
+
+              # --- Navegação e sistema ----------------------------------------------------
+              alias ..='cd ..'
+              alias ...='cd ../..'
+              alias ls='ls -lh --color=auto'
+              alias la='ls -lah --color=auto'
+              alias l='eza --group-directories-first'
+              alias ll='eza -lh --git --group-directories-first'
+              alias lt='eza --tree --level=2 --group-directories-first'
+              alias c='clear'
+              alias mkdir='mkdir -pv'
+              alias cp='cp -iv'
+              alias mv='mv -iv'
+              alias df='df -h'
+              alias dus='du -sh * | sort -h'
+              alias myip='curl -s ifconfig.me && echo'
+              alias ports='ss -tulpen'
+              alias h='history'
+              alias here='xdg-open .'   # abre a pasta atual no Dolphin
+
+              # --- SteamOS: Homebrew, Flatpak e distrobox -----------------------------------
+              # O sistema é atualizado pelo Steam (Configurações -> Sistema).
+              alias sys-readonly='steamos-readonly status'
+              alias brew-update='brew update && brew upgrade'
+              alias fp-install='flatpak install --user flathub'
+              alias fp-remove='flatpak uninstall --user'
+              alias fp-update='flatpak update --user -y'
+              alias fp-search='flatpak search'
+              alias box='distrobox enter'
+              alias boxes='distrobox list'
+
+              # --- Git --------------------------------------------------------------------
+              alias gc='git commit -m'
+
+              # --- Contêineres (docker CLI apontando para o Podman) ------------------------
+              alias up='docker compose up -d'
+              alias down='docker compose down'
+              alias dpa='docker ps -a'
+              alias di='docker images'
+              alias dlogs='docker logs -f'
+              alias dexec='docker exec -it'
+              alias dclean='docker system prune -f'
+
+              dbash() { docker exec -it "$1" /bin/bash; }
+              dsh()   { docker exec -it "$1" /bin/sh; }
+
+              # --- Kubernetes -------------------------------------------------------------
+              alias kga='kubectl get all'
+              alias kget='kubectl get'
+
+              kev() { kubectl get events --sort-by=.lastTimestamp "$@"; }
+              kbad() { kubectl get pods -A --field-selector=status.phase!=Running,status.phase!=Succeeded; }
+              ksecret() { kubectl get secret "$1" "${@:2}" -o json | jq '.data | map_values(@base64d)'; }
+              knetshoot() { kubectl run "netshoot-$RANDOM" --rm -it --restart=Never --image=nicolaka/netshoot -- "${@:-zsh}"; }
+
+              # --- Terraform e Python -----------------------------------------------------
+              alias tf='terraform'
+              alias va='source .venv/bin/activate'
+              alias mkvenv='python3 -m venv .venv && source .venv/bin/activate'
+
+              ansible-env() {
+                local v
+                for v in ~/.venvs/ansible ~/pyenv; do
+                  [[ -r $v/bin/activate ]] && { source $v/bin/activate; return; }
+                done
+                echo "venv do Ansible não encontrado (~/.venvs/ansible ou ~/pyenv)" >&2
+                return 1
+              }
+
+        # Sem chsh: o zsh mora em /home (Homebrew), e o shell de login apontando
+        # para fora do sistema quebraria o login se o Homebrew sumisse. O bash
+        # continua o shell de login e só abre o zsh nos terminais interativos.
+        - name: Abrir o zsh nos terminais interativos (via ~/.bashrc)
+          ansible.builtin.blockinfile:
+            path: "{{ target_home }}/.bashrc"
+            create: true
+            mode: "0644"
+            marker: "# {mark} workstation-setup: zsh do Homebrew"
+            block: |
+              # Para ficar no bash numa sessão: NO_ZSH=1 bash
+              if [[ $- == *i* && -z "$NO_ZSH" && -z "$ZSH_VERSION" && -x {{ brew_prefix }}/bin/zsh ]]; then
+                exec {{ brew_prefix }}/bin/zsh
+              fi
+
+    - name: Configurar delta como pager do git
+      community.general.git_config:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        scope: global
+      loop:
+        - {key: core.pager, value: delta}
+        - {key: interactive.diffFilter, value: delta --color-only}
+        - {key: delta.navigate, value: "true"}
+        - {key: delta.line-numbers, value: "true"}
+
+    - name: Configurar sudo sem senha para o grupo wheel
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/90-wheel-nopasswd
+        content: "%wheel ALL=(ALL) NOPASSWD: ALL\n"
+        owner: root
+        group: root
+        mode: "0440"
+        validate: "visudo -cf %s"
+      when: configure_passwordless_sudo | bool
+
+    # -------------------------------------------------------------------------
+    # KDE Plasma (Modo Desktop): submenus no lançador, pelo padrão de menus do
+    # freedesktop (~/.config/menus/applications-merged).
+    # -------------------------------------------------------------------------
+    - name: Configurar submenus no lançador do KDE Plasma
+      when: configure_kde_menu | bool
+      tags: [kde-menu]
+      block:
+        - name: Garantir diretórios do menu do KDE
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0755"
+          loop:
+            - "{{ target_home }}/.config/menus/applications-merged"
+            - "{{ target_home }}/.local/share/desktop-directories"
+
+        - name: Criar as entradas de diretório dos submenus
+          ansible.builtin.copy:
+            dest: "{{ target_home }}/.local/share/desktop-directories/workstation-{{ item.id }}.directory"
+            mode: "0644"
+            content: |
+              [Desktop Entry]
+              Type=Directory
+              Name={{ item.name }}
+              Icon={{ item.icon }}
+          loop: "{{ kde_menu_folders }}"
+          notify: Atualizar cache do menu do KDE
+
+        - name: Verificar quais atalhos existem
+          ansible.builtin.stat:
+            path: "{{ item }}"
+          loop: "{{ kde_menu_folders | map(attribute='patterns') | flatten }}"
+          register: kde_menu_files
+
+        - name: Criar o menu com os submenus
+          ansible.builtin.copy:
+            dest: "{{ target_home }}/.config/menus/applications-merged/workstation-setup.menu"
+            mode: "0644"
+            content: |
+              <!DOCTYPE Menu PUBLIC "-//freedesktop//DTD Menu 1.0//EN"
+               "http://www.freedesktop.org/standards/menu-spec/1.0/menu.dtd">
+              <Menu>
+                <Name>Applications</Name>
+              {% for folder in kde_menu_folders %}
+                <Menu>
+                  <Name>{{ folder.name }}</Name>
+                  <Directory>workstation-{{ folder.id }}.directory</Directory>
+                  <Include>
+              {% for path in folder.patterns if path in kde_menu_present %}
+                    <Filename>{{ path | basename }}</Filename>
+              {% endfor %}
+                  </Include>
+                </Menu>
+              {% endfor %}
+              </Menu>
+          vars:
+            kde_menu_present: >-
+              {{ kde_menu_files.results | selectattr('stat.exists') | map(attribute='item') | list }}
+          notify: Atualizar cache do menu do KDE
+
+    - name: Mensagem final
+      ansible.builtin.debug:
+        msg:
+          - "Configuração concluída! Feche e abra o Konsole para entrar no zsh."
+          - "Próximos passos: p10k configure | gh auth login | claude"
+          - "Contêineres: docker ps (fala com o Podman) | distrobox list"
+          - "Script desenvolvido por Aleon Chagas"
+
+  handlers:
+    - name: Atualizar cache de fontes
+      ansible.builtin.command: fc-cache -f
+      changed_when: true
+
+    # Sem sessão gráfica (ex.: via SSH) o cache é refeito no próximo login.
+    - name: Atualizar cache do menu do KDE
+      ansible.builtin.command: kbuildsycoca6
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ target_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ target_uid }}/bus"
+      changed_when: true
+      failed_when: false

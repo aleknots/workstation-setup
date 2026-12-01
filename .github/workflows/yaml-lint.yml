@@ -1,0 +1,54 @@
+name: YAML Lint & Syntax Validation
+
+on:
+  push:
+    branches: [ main, dev, 'feature/**', 'bugfix/**', 'release/**', 'hotfix/**' ]
+  pull_request:
+    branches: [ main, dev ]
+
+jobs:
+  yaml-lint:
+    name: Validate YAML Files
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Run yamllint
+        uses: ibiqlik/action-yamllint@v3
+        with:
+          config_data: |
+            extends: relaxed
+            rules:
+              line-length: disable
+              document-start: disable
+
+  ansible:
+    name: Ansible syntax-check e ansible-lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Instalar Ansible, ansible-lint e as coleções usadas
+        run: |
+          pip install "ansible-core>=2.22,<2.23" "ansible-lint>=26.11,<27"
+          ansible-galaxy collection install community.general ansible.posix
+
+      # Cada playbook é conferido na própria pasta, com o próprio ansible.cfg/inventário
+      - name: Syntax-check de cada playbook
+        run: |
+          for pb in $(git ls-files '*-setup.yml'); do
+            echo "::group::$pb"
+            inv="localhost,"; [ -f "$(dirname "$pb")/inventory.ini" ] && inv=inventory.ini
+            (cd "$(dirname "$pb")" && ansible-playbook -i "$inv" --syntax-check "$(basename "$pb")")
+            echo "::endgroup::"
+          done
+
+      - name: ansible-lint (regras do .ansible-lint)
+        run: ansible-lint $(git ls-files '*-setup.yml')
